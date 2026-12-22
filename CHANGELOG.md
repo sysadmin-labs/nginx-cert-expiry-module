@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.1.2 (2026-12-22)
 
 ### Added
 
@@ -38,6 +38,18 @@
   file died before its first assertion with `loadable library and perl
   binaries are mismatched`, taking Build & Test, A/UBSan and Valgrind
   down together.
+
+## v0.1.1 (2026-10-21)
+
+### Fixed
+
+- A certificate more than about eleven years out was reported as expired
+  where `time_t` is 32 bits, which is FreeBSD on i386.  The fence held the
+  days inside `time_t`, but the remaining time is then added to the clock,
+  and the clock has already eaten most of that range; the sum overflowed
+  and read as a date in the past.  The sum is now held against what is left
+  of `time_t` and clamped to its maximum.  Nothing changes where `time_t`
+  is 64 bits.
 
 ## v0.1.0 (2026-10-20)
 
