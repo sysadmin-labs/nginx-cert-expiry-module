@@ -82,7 +82,7 @@ GET /metrics
 Content-Type: text/plain; version=0.0.4
 --- response_body_like eval
 my $d = quotemeta($::dir);
-qr/^\Q$::loaded\E\{file="$d\/rsa\.crt"\} $::rsa\n\Q$::loaded\E\{file="$d\/ec\.crt"\} $::ec\n.*^\Q$::ondisk\E\{file="$d\/rsa\.crt"\} $::rsa\n\Q$::ondisk\E\{file="$d\/ec\.crt"\} $::ec\n.*^nginx_cert_expiry_file_readable\{file="$d\/rsa\.crt"\} 1\n.*^nginx_cert_expiry_reload_pending\{file="$d\/rsa\.crt"\} 0\nnginx_cert_expiry_reload_pending\{file="$d\/ec\.crt"\} 0\n.*^nginx_cert_expiry_last_success_timestamp_seconds\{file="$d\/ec\.crt"\} \d+\n/sm
+qr/^\Q$::loaded\E\{context="http",file="$d\/rsa\.crt"\} $::rsa\n\Q$::loaded\E\{context="http",file="$d\/ec\.crt"\} $::ec\n.*^\Q$::ondisk\E\{context="http",file="$d\/rsa\.crt"\} $::rsa\n\Q$::ondisk\E\{context="http",file="$d\/ec\.crt"\} $::ec\n.*^nginx_cert_expiry_file_readable\{context="http",file="$d\/rsa\.crt"\} 1\n.*^nginx_cert_expiry_reload_pending\{context="http",file="$d\/rsa\.crt"\} 0\nnginx_cert_expiry_reload_pending\{context="http",file="$d\/ec\.crt"\} 0\n.*^nginx_cert_expiry_last_success_timestamp_seconds\{context="http",file="$d\/ec\.crt"\} \d+\n/sm
 --- no_error_log
 [alert]
 
@@ -189,7 +189,7 @@ nginx_cert_expiry
 GET /metrics
 --- response_body_like eval
 my $d = quotemeta($::dir);
-qr/^nginx_cert_expiry_not_inventoried\{reason="variables",certificate="$d\/\$ssl_server_name\.crt",config_file="[^"]*nginx\.conf",config_line="[1-9][0-9]*"\} 1\n/m
+qr/^nginx_cert_expiry_not_inventoried\{context="http",reason="variables",certificate="$d\/\$ssl_server_name\.crt",config_file="[^"]*nginx\.conf",config_line="[1-9][0-9]*"\} 1\n/m
 --- response_body_unlike
 ssl_server_name\.crt"\}
 --- no_error_log
@@ -208,7 +208,7 @@ ssl_server_name\.crt"\}
 --- request
 GET /metrics
 --- response_body_like eval
-qr/^nginx_cert_expiry_not_inventoried\{reason="data",certificate="data:",config_file="[^"]*nginx\.conf",config_line="[1-9][0-9]*"\} 1$/m
+qr/^nginx_cert_expiry_not_inventoried\{context="http",reason="data",certificate="data:",config_file="[^"]*nginx\.conf",config_line="[1-9][0-9]*"\} 1$/m
 --- response_body_unlike
 BEGIN CERTIFICATE
 --- no_error_log
@@ -227,7 +227,7 @@ BEGIN CERTIFICATE
 --- request
 GET /metrics
 --- response_body_like eval
-qr/^\Q$::loaded\E\{file="\Q$::odd_label\E"\} $::rsa\n/m
+qr/^\Q$::loaded\E\{context="http",file="\Q$::odd_label\E"\} $::rsa\n/m
 --- no_error_log
 [alert]
 
@@ -243,7 +243,7 @@ GET /metrics
 --- response_body_like eval
 qr/\A# HELP nginx_cert_expiry_loaded_not_after_timestamp_seconds /
 --- response_body_unlike
-\{file=
+\{context=
 --- no_error_log
 [alert]
 

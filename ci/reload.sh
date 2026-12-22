@@ -9,10 +9,9 @@
 #
 # usage: ci/reload.sh <nginx binary>
 #
-# Set RELOAD_LOAD_MODULE to the path of the .so to exercise a loadable
-# build -- or, here, to both of them separated by a space and in load
-# order, the stream one first.  RELOADS sets a different number of rounds,
-# RELOAD_PORT moves the listener.
+# Set RELOAD_LOAD_MODULE to the objects of a loadable build, separated by
+# a space and in load order, as ci/modules.sh prints them.  RELOADS sets a
+# different number of rounds, RELOAD_PORT moves the listener.
 #
 # ci/reload.conf carries the part that differs per module.  It is sourced,
 # with $WORK and $PORT already set, and defines:

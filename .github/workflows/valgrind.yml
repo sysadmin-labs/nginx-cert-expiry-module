@@ -40,6 +40,19 @@ jobs:
             TEST_NGINX_BINARY="$HOME/nginx/sbin/nginx" \
             prove -r t/ 2>&1 | tee valgrind.log
 
+      - name: Run the expiry driver under valgrind
+        run: |
+          set -o pipefail
+          # The log lines of http and stream servers, $ssl_expiry_days of
+          # an http request and of a stream session, and a stream block
+          # without an http block: what the suite with its one process
+          # and no TLS client does not reach.  Run as the runner, so the
+          # reports need no handing back.
+          mkdir -p vglog
+          EXPIRY_WRAP="valgrind --leak-check=no --log-file=$PWD/vglog/expiry.%p" \
+            EXPIRY_DEADLINE=120 \
+            ci/expiry.sh "$HOME/nginx/sbin/nginx" 2>&1 | tee -a valgrind.log
+
       - name: Run the inventory driver under valgrind
         run: |
           set -o pipefail

@@ -5,6 +5,13 @@
 # workers may not read, a certificate named with variables, a file name
 # that needs escaping, and a scrape that lands on any of four workers.
 #
+# Where nginx has stream_ssl, stream servers go through the same: a file
+# only a stream server names is renewed, one is root's alone, one file is
+# named by an http and a stream server both, and one stream server names
+# its certificate with variables.  A last reload points the stream server
+# of the shared file elsewhere, after which that file has an http side
+# only.
+#
 # t/ cannot do this.  It runs nginx as the user who runs the suite, with
 # one process, and a file that only root may read needs a master that runs
 # as root and workers that do not.
@@ -13,13 +20,14 @@
 #
 # Needs sudo without a password: the master runs as root, the workers as
 # the user who runs this script, so they can read the work directory but
-# not the one certificate that is made root's alone.
+# not the certificates that are made root's alone.
 #
 #     PROMTOOL             promtool(1), which has to accept every answer;
 #                          "skip" leaves that check out, and says so
-#     INVENTORY_LOAD_MODULE  path to ngx_http_cert_expiry_module.so, to
-#                          test a loadable build
-#     INVENTORY_PORT       first of the two ports used, 18600 by default
+#     INVENTORY_LOAD_MODULE  the objects of a loadable build, space
+#                          separated and in load order, as ci/modules.sh
+#                          prints them
+#     INVENTORY_PORT       first of the six ports used, 18600 by default
 #     INVENTORY_WRAP       a command nginx runs under, e.g. valgrind
 #     INVENTORY_DEADLINE   seconds any one state may take to appear, 20
 #     INVENTORY_SCRAPES    scrapes per round across the workers, 200
@@ -35,6 +43,7 @@ PORT=${INVENTORY_PORT:-18600}
 DEADLINE=${INVENTORY_DEADLINE:-20}
 SCRAPES=${INVENTORY_SCRAPES:-200}
 PROMTOOL=${PROMTOOL:-}
+LOAD=${INVENTORY_LOAD_MODULE:-}
 WORKERS=4
 
 case $NGINX in
@@ -46,6 +55,21 @@ command -v openssl > /dev/null || { echo "openssl(1) is needed" >&2; exit 2; }
 command -v curl > /dev/null || { echo "curl(1) is needed" >&2; exit 2; }
 sudo -n true 2> /dev/null ||
 	{ echo "ci/inventory.sh: needs sudo without a password" >&2; exit 2; }
+
+STREAM=no
+if "$NGINX" -V 2>&1 | grep -q -- '--with-stream_ssl_module'; then
+	STREAM=yes
+	case " $LOAD " in
+	"  ") ;;
+	*/ngx_stream_cert_expiry_module.so" "*) ;;
+	*)
+		echo "ci/inventory.sh: nginx has stream_ssl, but" \
+			"INVENTORY_LOAD_MODULE does not load" \
+			"ngx_stream_cert_expiry_module.so" >&2
+		exit 2
+		;;
+	esac
+fi
 
 if [ -z "$PROMTOOL" ]; then
 	echo "ci/inventory.sh: set PROMTOOL to promtool(1), or to skip" >&2
@@ -80,13 +104,18 @@ selfsigned() {
 		{ echo "openssl could not make $1" >&2; exit 2; }
 }
 
-# swap: renewed on disk later on, with the same key, so that the reload
-# can load it
-selfsigned swap 30
+# A certificate that is renewed on disk later on, with the same key, so
+# that the reload can load it.  $1 file stem, $2 days now, $3 days after.
+renewable() {
+	selfsigned "$1" "$2"
+	openssl req -x509 -new -key "$WORK/certs/$1.key" -days "$3" \
+		-out "$WORK/certs/$1.next" -subj "/CN=$1.test" > /dev/null 2>&1 ||
+		{ echo "openssl could not renew $1" >&2; exit 2; }
+}
+
+# swap: renewed on disk later on
+renewable swap 30 90
 SWAP_OLD=$(enddate "$WORK/certs/swap.crt")
-openssl req -x509 -new -key "$WORK/certs/swap.key" -days 90 \
-	-out "$WORK/certs/swap.next" -subj "/CN=swap.test" > /dev/null 2>&1 ||
-	{ echo "openssl could not renew swap" >&2; exit 2; }
 SWAP_NEW=$(enddate "$WORK/certs/swap.next")
 
 # locked: readable by root alone, so by the master and not by a worker
@@ -104,68 +133,142 @@ ODD_CONF=$(printf '%s' "$WORK/certs/" | sed 's/[\\"]/\\&/g')$(printf 'odd\\"b\\\
 ODD_LABEL=$(printf '%s' "$WORK/certs/" | sed 's/[\\"]/\\&/g')$(printf 'odd\\"b\\\\c\\nd\357\277\275.crt')
 
 echo "== certificates"
-echo "  swap   notAfter $SWAP_OLD, renewed to $SWAP_NEW"
-echo "  locked notAfter $LOCKED, root 0600"
-echo "  odd    notAfter $ODD"
+echo "  swap    notAfter $SWAP_OLD, renewed to $SWAP_NEW"
+echo "  locked  notAfter $LOCKED, root 0600"
+echo "  odd     notAfter $ODD"
+
+if [ "$STREAM" = yes ]; then
+	# sswap: the stream twin of swap, named by a stream server only
+	renewable sswap 20 80
+	SSWAP_OLD=$(enddate "$WORK/certs/sswap.crt")
+	SSWAP_NEW=$(enddate "$WORK/certs/sswap.next")
+	# both: named by an http and a stream server, loaded twice
+	renewable both 25 85
+	BOTH_OLD=$(enddate "$WORK/certs/both.crt")
+	BOTH_NEW=$(enddate "$WORK/certs/both.next")
+	# slocked: the stream twin of locked
+	selfsigned slocked 35
+	SLOCKED=$(enddate "$WORK/certs/slocked.crt")
+	echo "  sswap   notAfter $SSWAP_OLD, renewed to $SSWAP_NEW, stream only"
+	echo "  both    notAfter $BOTH_OLD, renewed to $BOTH_NEW, http and stream"
+	echo "  slocked notAfter $SLOCKED, root 0600, stream only"
+else
+	echo "  no stream_ssl in this nginx, the stream part is left out"
+fi
 
 load=
-[ -n "${INVENTORY_LOAD_MODULE:-}" ] && load="load_module $INVENTORY_LOAD_MODULE;"
+for so in $LOAD; do
+	load="$load
+load_module $so;"
+done
 
-{
-	printf '%s\n' "$load"
-	printf 'user %s %s;\n' "$(id -un)" "$(id -gn)"
-	printf 'worker_processes %s;\n' "$WORKERS"
-	printf 'pid %s/logs/nginx.pid;\n' "$WORK"
-	printf 'error_log %s/logs/error.log info;\n' "$WORK"
-	printf 'events { worker_connections 64; }\n'
-	printf 'http {\n'
-	printf '    access_log off;\n'
-	printf '    client_body_temp_path %s/tmp/body;\n' "$WORK"
-	printf '    proxy_temp_path %s/tmp/proxy;\n' "$WORK"
-	printf '    fastcgi_temp_path %s/tmp/fastcgi;\n' "$WORK"
-	printf '    uwsgi_temp_path %s/tmp/uwsgi;\n' "$WORK"
-	printf '    scgi_temp_path %s/tmp/scgi;\n' "$WORK"
-	printf '    cert_expiry_check 1s;\n'
+stream_block() {
+	# $1 the file stem the stream server on PORT + 4 names
+	[ "$STREAM" = yes ] || return 0
+	printf 'stream {\n'
 	printf '    server {\n'
-	printf '        listen 127.0.0.1:%s ssl;\n' "$((PORT + 1))"
-	printf '        server_name swap.test;\n'
-	printf '        ssl_certificate %s/certs/swap.crt;\n' "$WORK"
-	printf '        ssl_certificate_key %s/certs/swap.key;\n' "$WORK"
+	printf '        listen 127.0.0.1:%s;\n' "$((PORT + 2))"
+	printf '        ssl_certificate %s/certs/sswap.crt;\n' "$WORK"
+	printf '        ssl_certificate_key %s/certs/sswap.key;\n' "$WORK"
+	printf '        return x;\n'
 	printf '    }\n'
 	printf '    server {\n'
-	printf '        listen 127.0.0.1:%s ssl;\n' "$((PORT + 1))"
-	printf '        server_name locked.test;\n'
-	printf '        ssl_certificate %s/certs/locked.crt;\n' "$WORK"
-	printf '        ssl_certificate_key %s/certs/locked.key;\n' "$WORK"
+	printf '        listen 127.0.0.1:%s;\n' "$((PORT + 3))"
+	printf '        ssl_certificate %s/certs/slocked.crt;\n' "$WORK"
+	printf '        ssl_certificate_key %s/certs/slocked.key;\n' "$WORK"
+	printf '        return x;\n'
 	printf '    }\n'
 	printf '    server {\n'
-	printf '        listen 127.0.0.1:%s ssl;\n' "$((PORT + 1))"
-	printf '        server_name odd.test;\n'
-	printf '        ssl_certificate "%s";\n' "$ODD_CONF"
-	printf '        ssl_certificate_key %s/certs/odd.key;\n' "$WORK"
+	printf '        listen 127.0.0.1:%s;\n' "$((PORT + 4))"
+	printf '        ssl_certificate %s/certs/%s.crt;\n' "$WORK" "$1"
+	printf '        ssl_certificate_key %s/certs/%s.key;\n' "$WORK" "$1"
+	printf '        return x;\n'
 	printf '    }\n'
-	printf '    server { # the one with variables\n'
-	printf '        listen 127.0.0.1:%s ssl;\n' "$((PORT + 1))"
-	printf '        server_name var.test;\n'
+	printf '    server { # the stream one with variables\n'
+	printf '        listen 127.0.0.1:%s;\n' "$((PORT + 5))"
 	printf '        ssl_certificate %s/certs/$ssl_server_name.crt;\n' "$WORK"
-	printf '        ssl_certificate_key %s/certs/swap.key;\n' "$WORK"
-	printf '    }\n'
-	printf '    server {\n'
-	printf '        listen 127.0.0.1:%s reuseport;\n' "$PORT"
-	printf '        location = /metrics {\n'
-	printf '            allow 127.0.0.1;\n'
-	printf '            deny all;\n'
-	printf '            add_header X-Worker $pid always;\n'
-	printf '            cert_expiry_status;\n'
-	printf '        }\n'
+	printf '        ssl_certificate_key %s/certs/sswap.key;\n' "$WORK"
+	printf '        return x;\n'
 	printf '    }\n'
 	printf '}\n'
-} > "$WORK/conf/nginx.conf"
+}
 
-VAR_LINE=$(grep -n 'the one with variables' "$WORK/conf/nginx.conf" | cut -d: -f1)
+http_both() {
+	[ "$STREAM" = yes ] || return 0
+	printf '    server {\n'
+	printf '        listen 127.0.0.1:%s ssl;\n' "$((PORT + 1))"
+	printf '        server_name both.test;\n'
+	printf '        ssl_certificate %s/certs/both.crt;\n' "$WORK"
+	printf '        ssl_certificate_key %s/certs/both.key;\n' "$WORK"
+	printf '    }\n'
+}
 
-sudo chown root:root "$WORK/certs/locked.crt" "$WORK/certs/locked.key"
-sudo chmod 0600 "$WORK/certs/locked.crt" "$WORK/certs/locked.key"
+configure() {
+	# $1 the file stem the stream server on PORT + 4 names
+	{
+		printf '%s\n' "$load"
+		printf 'user %s %s;\n' "$(id -un)" "$(id -gn)"
+		printf 'worker_processes %s;\n' "$WORKERS"
+		printf 'pid %s/logs/nginx.pid;\n' "$WORK"
+		printf 'error_log %s/logs/error.log info;\n' "$WORK"
+		printf 'events { worker_connections 64; }\n'
+		stream_block "$1"
+		printf 'http {\n'
+		printf '    access_log off;\n'
+		printf '    client_body_temp_path %s/tmp/body;\n' "$WORK"
+		printf '    proxy_temp_path %s/tmp/proxy;\n' "$WORK"
+		printf '    fastcgi_temp_path %s/tmp/fastcgi;\n' "$WORK"
+		printf '    uwsgi_temp_path %s/tmp/uwsgi;\n' "$WORK"
+		printf '    scgi_temp_path %s/tmp/scgi;\n' "$WORK"
+		printf '    cert_expiry_check 1s;\n'
+		printf '    server {\n'
+		printf '        listen 127.0.0.1:%s ssl;\n' "$((PORT + 1))"
+		printf '        server_name swap.test;\n'
+		printf '        ssl_certificate %s/certs/swap.crt;\n' "$WORK"
+		printf '        ssl_certificate_key %s/certs/swap.key;\n' "$WORK"
+		printf '    }\n'
+		printf '    server {\n'
+		printf '        listen 127.0.0.1:%s ssl;\n' "$((PORT + 1))"
+		printf '        server_name locked.test;\n'
+		printf '        ssl_certificate %s/certs/locked.crt;\n' "$WORK"
+		printf '        ssl_certificate_key %s/certs/locked.key;\n' "$WORK"
+		printf '    }\n'
+		printf '    server {\n'
+		printf '        listen 127.0.0.1:%s ssl;\n' "$((PORT + 1))"
+		printf '        server_name odd.test;\n'
+		printf '        ssl_certificate "%s";\n' "$ODD_CONF"
+		printf '        ssl_certificate_key %s/certs/odd.key;\n' "$WORK"
+		printf '    }\n'
+		http_both
+		printf '    server { # the one with variables\n'
+		printf '        listen 127.0.0.1:%s ssl;\n' "$((PORT + 1))"
+		printf '        server_name var.test;\n'
+		printf '        ssl_certificate %s/certs/$ssl_server_name.crt;\n' "$WORK"
+		printf '        ssl_certificate_key %s/certs/swap.key;\n' "$WORK"
+		printf '    }\n'
+		printf '    server {\n'
+		printf '        listen 127.0.0.1:%s reuseport;\n' "$PORT"
+		printf '        location = /metrics {\n'
+		printf '            allow 127.0.0.1;\n'
+		printf '            deny all;\n'
+		printf '            add_header X-Worker $pid always;\n'
+		printf '            cert_expiry_status;\n'
+		printf '        }\n'
+		printf '    }\n'
+		printf '}\n'
+	} > "$WORK/conf/nginx.conf"
+}
+
+configure both
+
+VAR_LINE=$(grep -n '# the one with variables' "$WORK/conf/nginx.conf" | cut -d: -f1)
+SVAR_LINE=$(grep -n '# the stream one with variables' "$WORK/conf/nginx.conf" | cut -d: -f1)
+
+for stem in locked slocked; do
+	[ -f "$WORK/certs/$stem.crt" ] || continue
+	sudo chown root:root "$WORK/certs/$stem.crt" "$WORK/certs/$stem.key"
+	sudo chmod 0600 "$WORK/certs/$stem.crt" "$WORK/certs/$stem.key"
+done
 
 # sudo resets the environment, the sanitizers' options are passed on
 set -- env
@@ -200,14 +303,21 @@ scrape() {
 	BODY=$(curl -s --max-time 5 "$URL" 2> /dev/null || true)
 }
 
-# the value of one sample of $BODY: $1 metric, $2 label value as written
+# The value of one sample of $BODY: $1 metric, $2 the block, http or
+# stream, $3 the file as the label writes it.
 value() {
-	printf '%s\n' "$BODY" | grep -F "$1{file=\"$2\"} " | sed 's/.* //'
+	printf '%s\n' "$BODY" | grep -F "$1{context=\"$2\",file=\"$3\"} " |
+		sed 's/.* //'
 }
 
-# true when the sample $1 for the file $2 is $3
+# true when the sample $1 of the block $2 for the file $3 is $4
 is() {
-	[ "$(value "$1" "$2")" = "$3" ]
+	[ "$(value "$1" "$2" "$3")" = "$4" ]
+}
+
+# true when no family has a sample of the block $1 for the file $2
+absent() {
+	! printf '%s\n' "$BODY" | grep -qF "{context=\"$1\",file=\"$2\"}"
 }
 
 # Scrape until the condition holds, at most $DEADLINE seconds.  The
@@ -227,7 +337,8 @@ answers() {
 }
 
 checked_after() {
-	[ "$(value "$CHECKED" "$LOCK")" -gt "$1" ] 2> /dev/null
+	# $1 the block, $2 the file, $3 the time the check has to pass
+	[ "$(value "$CHECKED" "$1" "$2")" -gt "$3" ] 2> /dev/null
 }
 
 # none of the given processes is left
@@ -247,6 +358,9 @@ SUCCESS=nginx_cert_expiry_last_success_timestamp_seconds
 
 SWAP=$WORK/certs/swap.crt
 LOCK=$WORK/certs/locked.crt
+SSWAP=$WORK/certs/sswap.crt
+SLOCK=$WORK/certs/slocked.crt
+BOTH=$WORK/certs/both.crt
 
 lint() {
 	# $1 what is being linted; the body is in $BODY
@@ -288,6 +402,88 @@ across_workers() {
 	}
 }
 
+# A file nobody touched: loaded and on disk are $3, nothing is pending.
+# $1 the block, $2 the file.
+untouched() {
+	await is "$ONDISK" "$1" "$2" "$3" ||
+		note "$1 $2: on disk $(value "$ONDISK" "$1" "$2"), expected $3"
+	is "$LOADED" "$1" "$2" "$3" ||
+		note "$1 $2: loaded $(value "$LOADED" "$1" "$2"), expected $3"
+	is "$PENDING" "$1" "$2" 0 ||
+		note "$1 $2: a reload is pending for a file nobody touched"
+	is "$READABLE" "$1" "$2" 1 ||
+		note "$1 $2: not readable"
+}
+
+# A file root alone may read.  $1 the block, $2 the file, $3 its notAfter.
+root_only() {
+	await is "$READABLE" "$1" "$2" 0 ||
+		note "$1 $2: readable stays $(value "$READABLE" "$1" "$2") for a file only root may read"
+	first=$(value "$SUCCESS" "$1" "$2")
+	seen=$(value "$CHECKED" "$1" "$2")
+	await checked_after "$1" "$2" "$seen" ||
+		note "$1 $2: the check did not run again"
+	echo "  $1: last check $(value "$CHECKED" "$1" "$2"), last success $first"
+	is "$SUCCESS" "$1" "$2" "$first" ||
+		note "$1 $2: the last success moved to $(value "$SUCCESS" "$1" "$2") although no read succeeded"
+	[ "$(value "$CHECKED" "$1" "$2")" -gt "$first" ] 2> /dev/null ||
+		note "$1 $2: the last check is not later than the last success"
+	is "$LOADED" "$1" "$2" "$3" ||
+		note "$1 $2: loaded $(value "$LOADED" "$1" "$2"), expected $3"
+	is "$ONDISK" "$1" "$2" "$3" ||
+		note "$1 $2: the master's read is lost: $(value "$ONDISK" "$1" "$2"), expected $3"
+	is "$PENDING" "$1" "$2" 0 ||
+		note "$1 $2: a reload is pending"
+}
+
+# Renewed on disk, not loaded yet.  $1 block, $2 file, $3 old, $4 new.
+renewed() {
+	await is "$ONDISK" "$1" "$2" "$4" ||
+		note "$1 $2: on disk stays $(value "$ONDISK" "$1" "$2"), expected $4"
+	is "$LOADED" "$1" "$2" "$3" ||
+		note "$1 $2: loaded $(value "$LOADED" "$1" "$2") moved without a reload, expected $3"
+	is "$PENDING" "$1" "$2" 1 ||
+		note "$1 $2: pending $(value "$PENDING" "$1" "$2"), expected 1"
+	echo "  $1 $(basename "$2"): on disk $(value "$ONDISK" "$1" "$2"), loaded $(value "$LOADED" "$1" "$2"), pending $(value "$PENDING" "$1" "$2")"
+}
+
+# Loaded by the reload.  $1 block, $2 file, $3 new.
+reloaded() {
+	await is "$LOADED" "$1" "$2" "$3" ||
+		note "$1 $2: loaded $(value "$LOADED" "$1" "$2") after the reload, expected $3"
+	is "$ONDISK" "$1" "$2" "$3" ||
+		note "$1 $2: on disk $(value "$ONDISK" "$1" "$2"), expected $3"
+	is "$PENDING" "$1" "$2" 0 ||
+		note "$1 $2: pending $(value "$PENDING" "$1" "$2") after the reload, expected 0"
+	echo "  $1 $(basename "$2"): on disk $(value "$ONDISK" "$1" "$2"), loaded $(value "$LOADED" "$1" "$2"), pending $(value "$PENDING" "$1" "$2")"
+}
+
+# $1 the block, $2 the line of the server block
+variables_listed() {
+	if printf '%s\n' "$BODY" |
+		grep -F "nginx_cert_expiry_not_inventoried{context=\"$1\",reason=\"variables\"," |
+		grep -F "certificate=\"$WORK/certs/\$ssl_server_name.crt\"" |
+		grep -F "config_file=\"$WORK/conf/nginx.conf\"" |
+		grep -qF "config_line=\"$2\"} 1"
+	then
+		echo "  $1: listed, with the server block on line $2"
+	else
+		note "$1: not listed as not inventoried, or not with line $2"
+		printf '%s\n' "$BODY" | grep not_inventoried | sed 's/^/    /' >&2
+	fi
+}
+
+# reload and wait for the old generation to leave
+reload() {
+	# the workers that answered the last round are the old generation;
+	# once they are gone, every answer comes from the new one
+	generation=$ROUND_PIDS
+	sudo kill -HUP "$MASTER"
+	# shellcheck disable=SC2086  # one pid per word
+	await gone $generation ||
+		note "the old generation of workers is still there after ${DEADLINE}s"
+}
+
 echo "== nginx answers"
 await answers || { note "no answer from $URL within ${DEADLINE}s"; exit 1; }
 MASTER=$(cat "$WORK/logs/nginx.pid")
@@ -295,90 +491,103 @@ echo "  master $MASTER"
 lint "at start"
 
 echo "== swap.crt as loaded"
-await is "$ONDISK" "$SWAP" "$SWAP_OLD" ||
-	note "on disk $(value "$ONDISK" "$SWAP"), expected $SWAP_OLD"
-is "$LOADED" "$SWAP" "$SWAP_OLD" ||
-	note "loaded $(value "$LOADED" "$SWAP"), expected $SWAP_OLD"
-is "$PENDING" "$SWAP" 0 || note "a reload is pending for a file nobody touched"
-is "$READABLE" "$SWAP" 1 || note "swap.crt is not readable"
+untouched http "$SWAP" "$SWAP_OLD"
 
 echo "== locked.crt: root 0600, the workers may not read it"
-await is "$READABLE" "$LOCK" 0 ||
-	note "readable stays $(value "$READABLE" "$LOCK") for a file only root may read"
-first=$(value "$SUCCESS" "$LOCK")
-seen=$(value "$CHECKED" "$LOCK")
-await checked_after "$seen" ||
-	note "the check of locked.crt did not run again"
-echo "  last check $(value "$CHECKED" "$LOCK"), last success $first"
-is "$SUCCESS" "$LOCK" "$first" ||
-	note "the last success moved to $(value "$SUCCESS" "$LOCK") although no read succeeded"
-[ "$(value "$CHECKED" "$LOCK")" -gt "$first" ] 2> /dev/null ||
-	note "the last check is not later than the last success"
-is "$LOADED" "$LOCK" "$LOCKED" ||
-	note "loaded $(value "$LOADED" "$LOCK"), expected $LOCKED"
-is "$ONDISK" "$LOCK" "$LOCKED" ||
-	note "the master's read is lost: $(value "$ONDISK" "$LOCK"), expected $LOCKED"
-is "$PENDING" "$LOCK" 0 || note "a reload is pending for locked.crt"
+root_only http "$LOCK" "$LOCKED"
 
 echo "== a certificate named with variables"
-if printf '%s\n' "$BODY" | grep -F 'nginx_cert_expiry_not_inventoried{reason="variables",' |
-	grep -F "certificate=\"$WORK/certs/\$ssl_server_name.crt\"" |
-	grep -F "config_file=\"$WORK/conf/nginx.conf\"" |
-	grep -qF "config_line=\"$VAR_LINE\"} 1"
-then
-	echo "  listed, with the server block on line $VAR_LINE"
-else
-	note "not listed as not inventoried, or not with line $VAR_LINE"
-	printf '%s\n' "$BODY" | grep not_inventoried | sed 's/^/    /' >&2
-fi
+variables_listed http "$VAR_LINE"
 printf '%s\n' "$BODY" | grep -q 'ssl_server_name.crt"}' &&
 	note "the certificate with variables appears as a watched file"
 
 echo "== a file name that needs escaping"
-if is "$LOADED" "$ODD_LABEL" "$ODD"; then
+if is "$LOADED" http "$ODD_LABEL" "$ODD"; then
 	echo "  escaped, and loaded $ODD"
 else
 	note "no sample with the escaped label for the odd file name"
 	printf '%s\n' "$BODY" | grep -F 'odd' | sed 's/^/    /' >&2
 fi
 
+if [ "$STREAM" = yes ]; then
+	echo "== sswap.crt, named by a stream server only"
+	untouched stream "$SSWAP" "$SSWAP_OLD"
+	absent http "$SSWAP" || note "sswap.crt has an http side"
+
+	echo "== slocked.crt: root 0600, stream only"
+	root_only stream "$SLOCK" "$SLOCKED"
+
+	echo "== both.crt, named by an http and a stream server"
+	untouched http "$BOTH" "$BOTH_OLD"
+	untouched stream "$BOTH" "$BOTH_OLD"
+
+	echo "== a stream certificate named with variables"
+	variables_listed stream "$SVAR_LINE"
+fi
+
 echo "== every worker, before the renewal"
 across_workers "before the renewal"
 
-echo "== swap.crt renewed on disk, no reload"
-cp "$WORK/certs/swap.next" "$WORK/certs/swap.tmp"
-mv "$WORK/certs/swap.tmp" "$SWAP"
-await is "$ONDISK" "$SWAP" "$SWAP_NEW" ||
-	note "on disk stays $(value "$ONDISK" "$SWAP"), expected $SWAP_NEW"
-is "$LOADED" "$SWAP" "$SWAP_OLD" ||
-	note "loaded $(value "$LOADED" "$SWAP") moved without a reload, expected $SWAP_OLD"
-is "$PENDING" "$SWAP" 1 ||
-	note "pending $(value "$PENDING" "$SWAP"), expected 1"
-echo "  on disk $(value "$ONDISK" "$SWAP"), loaded $(value "$LOADED" "$SWAP"), pending $(value "$PENDING" "$SWAP")"
+echo "== renewed on disk, no reload"
+for stem in swap sswap both; do
+	[ -f "$WORK/certs/$stem.next" ] || continue
+	cp "$WORK/certs/$stem.next" "$WORK/certs/$stem.tmp"
+	mv "$WORK/certs/$stem.tmp" "$WORK/certs/$stem.crt"
+done
+renewed http "$SWAP" "$SWAP_OLD" "$SWAP_NEW"
+if [ "$STREAM" = yes ]; then
+	renewed stream "$SSWAP" "$SSWAP_OLD" "$SSWAP_NEW"
+	renewed http "$BOTH" "$BOTH_OLD" "$BOTH_NEW"
+	renewed stream "$BOTH" "$BOTH_OLD" "$BOTH_NEW"
+	is "$PENDING" stream "$SLOCK" 0 ||
+		note "slocked.crt is pending without a renewal"
+fi
+is "$PENDING" http "$LOCK" 0 || note "locked.crt is pending without a renewal"
 lint "with a reload pending"
 across_workers "with a reload pending"
 
 echo "== reload"
-# the workers that answered the last round are the old generation; once
-# they are gone, every answer comes from the new one
-generation=$ROUND_PIDS
-sudo kill -HUP "$MASTER"
-# shellcheck disable=SC2086  # one pid per word
-await gone $generation ||
-	note "the old generation of workers is still there after ${DEADLINE}s"
-await is "$LOADED" "$SWAP" "$SWAP_NEW" ||
-	note "loaded $(value "$LOADED" "$SWAP") after the reload, expected $SWAP_NEW"
-is "$ONDISK" "$SWAP" "$SWAP_NEW" ||
-	note "on disk $(value "$ONDISK" "$SWAP"), expected $SWAP_NEW"
-is "$PENDING" "$SWAP" 0 ||
-	note "pending $(value "$PENDING" "$SWAP") after the reload, expected 0"
-echo "  on disk $(value "$ONDISK" "$SWAP"), loaded $(value "$LOADED" "$SWAP"), pending $(value "$PENDING" "$SWAP")"
-await is "$READABLE" "$LOCK" 0 ||
+reload
+reloaded http "$SWAP" "$SWAP_NEW"
+await is "$READABLE" http "$LOCK" 0 ||
 	note "locked.crt reads as readable after the reload"
-is "$LOADED" "$LOCK" "$LOCKED" ||
-	note "loaded locked.crt $(value "$LOADED" "$LOCK") after the reload, expected $LOCKED"
+is "$LOADED" http "$LOCK" "$LOCKED" ||
+	note "loaded locked.crt $(value "$LOADED" http "$LOCK") after the reload, expected $LOCKED"
+if [ "$STREAM" = yes ]; then
+	reloaded stream "$SSWAP" "$SSWAP_NEW"
+	reloaded http "$BOTH" "$BOTH_NEW"
+	reloaded stream "$BOTH" "$BOTH_NEW"
+	await is "$READABLE" stream "$SLOCK" 0 ||
+		note "slocked.crt reads as readable after the reload"
+	is "$LOADED" stream "$SLOCK" "$SLOCKED" ||
+		note "loaded slocked.crt $(value "$LOADED" stream "$SLOCK") after the reload, expected $SLOCKED"
+fi
 lint "after the reload"
 across_workers "after the reload"
+
+if [ "$STREAM" = yes ]; then
+	# A reload reads both blocks at once, so it cannot load the file into
+	# one of them and not the other.  What it can change is which blocks
+	# name the file, and the samples have to follow.
+	echo "== reload with the stream server of both.crt on sswap.crt"
+	configure sswap
+	reload
+	await absent stream "$BOTH" ||
+		note "both.crt keeps a stream side after the stream server left it"
+	is "$LOADED" http "$BOTH" "$BOTH_NEW" ||
+		note "http both.crt: loaded $(value "$LOADED" http "$BOTH"), expected $BOTH_NEW"
+	is "$LOADED" stream "$SSWAP" "$SSWAP_NEW" ||
+		note "stream sswap.crt: loaded $(value "$LOADED" stream "$SSWAP"), expected $SSWAP_NEW"
+	echo "  both.crt: $(printf '%s\n' "$BODY" | grep -cF "file=\"$BOTH\"}") sample(s), all http"
+	# the master read the root-only files again, and they read as
+	# readable until the checking worker has looked at them itself
+	await is "$READABLE" http "$LOCK" 0 ||
+		note "locked.crt reads as readable after the reload"
+	await is "$READABLE" stream "$SLOCK" 0 ||
+		note "slocked.crt reads as readable after the reload"
+	lint "with both.crt in http only"
+	across_workers "with both.crt in http only"
+fi
 
 echo "== only GET and HEAD"
 code=$(curl -s -o /dev/null -w '%{http_code}' -X POST --data x "$URL" || true)

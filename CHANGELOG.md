@@ -1,5 +1,59 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- The certificates of `stream` servers are watched like those of `http`
+  servers: read in the master, checked by the same worker on the same
+  timer, logged with the same lines on the same levels, one line per file
+  whichever blocks name it.  A `stream` block is watched without an
+  `http` block, since the list of files, the timer and the zone now live
+  in a core module of their own and no longer in the http configuration.
+- `cert_expiry_status` lists the stream certificates as well, the loaded
+  one taken from the SSL context of the stream server.  Stream
+  certificates named with variables or given as `data:` are listed as not
+  inventoried, with the stream server block that names them.
+- `$ssl_expiry_days` in the `stream` block, with the meaning it has in
+  `http`: the days left on the certificate the handshake picked.
+- `cert_expiry_warn` and `cert_expiry_check` are accepted in the `stream`
+  block too, so that a configuration without an `http` block can set
+  them.  One value covers every certificate; given in both blocks, the
+  two have to agree.
+- A loadable build makes a second object, `ngx_stream_cert_expiry_module.so`,
+  loaded after `ngx_http_cert_expiry_module.so`, which keeps its name.
+  With `--with-stream=dynamic` the stream part is always loadable, also
+  with `--add-module`.  Loaded without the stream part, nginx says so
+  once per configuration that has a `stream` block.
+- CI: Build & Test runs every pinned release without stream, with stream
+  and without stream_ssl, with stream_ssl and with a loadable stream,
+  each built in and loadable.  `ci/build.sh` takes `CI_STREAM` for that,
+  and `ci/modules.sh` prints the loadable objects in load order.
+  `t/stream.t` covers the stream inventory and the settings in the stream
+  block; `ci/expiry.sh`, `ci/inventory.sh` and the reload test take
+  stream servers through what they take http servers through, and the
+  expiry driver now runs under valgrind as well.
+
+### Changed
+
+- Every sample of a file and every `nginx_cert_expiry_not_inventoried`
+  sample carries `context="http"` or `context="stream"`.  A file named in
+  both blocks is loaded into an SSL context of each and has two loaded
+  sides, and a family must not mix samples with and without the label, so
+  it is on every sample, also where no stream block exists.  This changes
+  the series of 0.1.2: their history ends at the upgrade and goes on
+  under the new label set.  Alerting rules that select by metric name or
+  by `file` keep working, but see two samples for a file named in both
+  blocks; a rule that aggregates or joins by `file` needs `context` in
+  its `by` or `on` list, or a `max by (file)`.  The README has the
+  rules rewritten.
+- `cert_expiry_check` under one second is now refused at the directive's
+  own line instead of at the end of the http block.
+- CI: `ci/expiry.sh` waits for each state with a deadline instead of
+  sleeping a fixed second after the start, and takes a list of objects to
+  load in `EXPIRY_LOAD_MODULE`, as `ci/inventory.sh` does in
+  `INVENTORY_LOAD_MODULE`.
+
 ## v0.1.2 (2026-12-22)
 
 ### Added

@@ -2,7 +2,9 @@ ngx_addon_name=ngx_http_cert_expiry_module
 
 # The module reads certificates, so it needs an nginx that has OpenSSL and
 # the ssl module.  Saying so here is friendlier than a compile error about
-# ngx_http_ssl_module half an hour later.
+# ngx_http_ssl_module half an hour later.  The stream part needs it as
+# well: the part both share lives next to the http part, and the inventory
+# is answered over http.
 if [ "$HTTP_SSL" != YES ]; then
     echo
     echo "$0: error: ngx_http_cert_expiry_module requires --with-http_ssl_module"
@@ -10,14 +12,39 @@ if [ "$HTTP_SSL" != YES ]; then
     exit 1
 fi
 
+cert_expiry_srcs="$ngx_addon_dir/src/ngx_cert_expiry_module.c \
+                  $ngx_addon_dir/src/ngx_http_cert_expiry_module.c"
+
 if test -n "$ngx_module_link"; then
+    # The http module comes first, it names the loadable object, which so
+    # keeps the name it has always had.  The core module goes with it.
     ngx_module_type=HTTP
-    ngx_module_name=$ngx_addon_name
-    ngx_module_srcs="$ngx_addon_dir/src/ngx_http_cert_expiry_module.c"
+    ngx_module_name="ngx_http_cert_expiry_module ngx_cert_expiry_module"
+    ngx_module_deps=$ngx_addon_dir/src/ngx_cert_expiry.h
+    ngx_module_srcs=$cert_expiry_srcs
 
     . auto/module
+
+    # Certificates of stream servers need stream_ssl.  Without it there is
+    # nothing to watch there, and the stream part is left out.
+    #
+    # A stream built as a loadable object cannot carry a module built into
+    # the binary, so the stream part is then loadable too, whatever this
+    # module is built as.
+    if [ "$STREAM" != NO ] && [ "$STREAM_SSL" = YES ]; then
+        ngx_module_type=STREAM
+        ngx_module_name=ngx_stream_cert_expiry_module
+        ngx_module_deps=$ngx_addon_dir/src/ngx_cert_expiry.h
+        ngx_module_srcs=$ngx_addon_dir/src/ngx_stream_cert_expiry_module.c
+
+        if [ "$STREAM" = DYNAMIC ]; then
+            ngx_module_link=DYNAMIC
+        fi
+
+        . auto/module
+    fi
 else
-    HTTP_MODULES="$HTTP_MODULES ngx_http_cert_expiry_module"
-    NGX_ADDON_SRCS="$NGX_ADDON_SRCS \
-        $ngx_addon_dir/src/ngx_http_cert_expiry_module.c"
+    HTTP_MODULES="$HTTP_MODULES ngx_http_cert_expiry_module \
+                  ngx_cert_expiry_module"
+    NGX_ADDON_SRCS="$NGX_ADDON_SRCS $cert_expiry_srcs"
 fi

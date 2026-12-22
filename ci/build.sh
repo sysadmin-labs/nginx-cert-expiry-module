@@ -10,6 +10,16 @@
 #     static    the module built into the binary (the default)
 #     dynamic   the module built as a loadable object
 #
+# CI_STREAM says what nginx gets of the stream subsystem:
+#
+#     ssl       --with-stream --with-stream_ssl_module (the default)
+#     dynamic   --with-stream=dynamic --with-stream_ssl_module
+#     plain     --with-stream, without stream_ssl
+#     none      no stream at all
+#
+# A loadable build, and any build with a loadable stream, puts its objects
+# into <install prefix>/modules; ci/modules.sh prints them in load order.
+#
 # nginx lands in $CI_WORK, ./ci-work by default, and is reused on a
 # second run.  A warning from this module's own source fails the build.
 
@@ -18,6 +28,7 @@ set -eu
 NGINX=${1:?nginx version missing}
 PREFIX=${2:?install prefix missing}
 MODE=${3:-static}
+STREAM=${CI_STREAM:-ssl}
 
 SRC=$(cd "$(dirname "$0")/.." && pwd)
 WORK=${CI_WORK:-$SRC/ci-work}
@@ -69,10 +80,29 @@ dynamic)
 	;;
 esac
 
+case $STREAM in
+ssl)
+	stream="--with-stream --with-stream_ssl_module"
+	;;
+dynamic)
+	stream="--with-stream=dynamic --with-stream_ssl_module"
+	;;
+plain)
+	stream=--with-stream
+	;;
+none)
+	stream=
+	;;
+*)
+	echo "ci/build.sh: unknown CI_STREAM \"$STREAM\"" >&2
+	exit 2
+	;;
+esac
+
 cd "$WORK/nginx-$NGINX"
 
 # --with-http_ssl_module is required: the module reads the certificates of
-# a TLS server.
+# a TLS server.  The stream part is built where stream_ssl is.
 
 # the sanitizer workflow builds through this script as well, so that
 # there is one build path and not two that drift apart
@@ -84,8 +114,9 @@ if [ -n "${CI_LD_OPT:-}" ]; then
 	set -- "$@" --with-ld-opt="$CI_LD_OPT"
 fi
 
-echo "== configure ($MODE)"
-./configure --prefix="$PREFIX" --with-debug --with-http_ssl_module \
+echo "== configure ($MODE, stream: $STREAM)"
+# shellcheck disable=SC2086  # $stream is a list of options on purpose
+./configure --prefix="$PREFIX" --with-debug --with-http_ssl_module $stream \
 	"$how=$SRC" "$@" > "$WORK/configure-$NGINX.log" 2>&1 ||
 	{ tail -30 "$WORK/configure-$NGINX.log"; exit 1; }
 
@@ -93,7 +124,7 @@ echo "== make -j$JOBS"
 make -j"$JOBS" > "$WORK/make-$NGINX.log" 2>&1 ||
 	{ tail -40 "$WORK/make-$NGINX.log"; exit 1; }
 
-if grep -E "ngx_http_cert_expiry_module\.c.*warning" "$WORK/make-$NGINX.log"; then
+if grep -E "(cert_expiry_module\.c|ngx_cert_expiry\.h).*warning" "$WORK/make-$NGINX.log"; then
 	echo "ci/build.sh: the compiler warned about this module, see above" >&2
 	exit 1
 fi

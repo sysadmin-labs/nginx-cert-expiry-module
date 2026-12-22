@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   expiry:
-    name: three certificates with known end dates
+    name: certificates with known end dates, in http and stream
     runs-on: ubuntu-latest
     timeout-minutes: 15
     # The suite in t/ can reach the configuration and the variable, but not
@@ -30,13 +30,20 @@ jobs:
         with:
           test-nginx: 'false'
 
-      - name: Build nginx
+      - name: Build nginx, built in, and loadable with a loadable stream
         run: |
           . .github/versions.env
           ci/build.sh "$NGINX_VERSION" "$HOME/nginx"
+          CI_STREAM=dynamic ci/build.sh "$NGINX_VERSION" "$HOME/nginx-dyn" dynamic
 
-      - name: Expiring, expired and healthy
+      - name: Expiring, expired and healthy, in http and stream
         run: ci/expiry.sh "$HOME/nginx/sbin/nginx"
+
+      - name: The same, every part loadable
+        run: |
+          # also checks that nginx says so when the stream part is left out
+          EXPIRY_LOAD_MODULE=$(ci/modules.sh "$HOME/nginx-dyn") \
+            ci/expiry.sh "$HOME/nginx-dyn/sbin/nginx"
 
   inventory:
     name: the inventory, across a renewal, a reload and four workers
@@ -76,5 +83,5 @@ jobs:
 
       - name: Loadable
         run: |
-          INVENTORY_LOAD_MODULE=$HOME/nginx-dyn/modules/ngx_http_cert_expiry_module.so \
+          INVENTORY_LOAD_MODULE=$(ci/modules.sh "$HOME/nginx-dyn") \
             ci/inventory.sh "$HOME/nginx-dyn/sbin/nginx"

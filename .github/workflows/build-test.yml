@@ -32,7 +32,45 @@ jobs:
         run: .github/scripts/pins.sh >> "$GITHUB_OUTPUT"
 
   suite:
-    name: nginx ${{ matrix.nginx }}
+    name: nginx ${{ matrix.nginx }}, stream ${{ matrix.stream }}
+    needs: pins
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    # The stream part is built where nginx has stream_ssl, and loadable
+    # where stream is: so every way of having stream, or not having it,
+    # is a build of its own.  t/stream.t skips itself without stream_ssl.
+    strategy:
+      fail-fast: false
+      matrix:
+        nginx: ${{ fromJSON(needs.pins.outputs.nginx) }}
+        stream: [ssl, dynamic, plain, none]
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/setup
+
+      - name: Build nginx ${{ matrix.nginx }}
+        env:
+          CI_STREAM: ${{ matrix.stream }}
+        run: ci/build.sh '${{ matrix.nginx }}' "$HOME/nginx"
+
+      - name: Run the test suite
+        run: |
+          # A stream built as loadable has to be loaded, and the stream
+          # part with it; for every other build the list is empty.
+          mods=$(ci/modules.sh "$HOME/nginx")
+          echo "loading: ${mods:-nothing}"
+          # The block order is pinned.  Test::Nginx shuffles by default,
+          # and a block that takes the server down is then reported
+          # against whichever block happened to run after it.
+          TEST_NGINX_LOAD_MODULES="$mods" \
+            TEST_NGINX_NO_SHUFFLE=1 \
+            TEST_NGINX_BINARY="$HOME/nginx/sbin/nginx" prove -r t/
+
+  dynamic:
+    name: loadable module, nginx ${{ matrix.nginx }}, stream ${{ matrix.stream }}
     needs: pins
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -41,28 +79,7 @@ jobs:
       fail-fast: false
       matrix:
         nginx: ${{ fromJSON(needs.pins.outputs.nginx) }}
-
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: ./.github/actions/setup
-
-      - name: Build nginx ${{ matrix.nginx }}
-        run: ci/build.sh '${{ matrix.nginx }}' "$HOME/nginx"
-
-      - name: Run the test suite
-        run: |
-          # The block order is pinned.  Test::Nginx shuffles by default,
-          # and a block that takes the server down is then reported
-          # against whichever block happened to run after it.
-          TEST_NGINX_NO_SHUFFLE=1 \
-            TEST_NGINX_BINARY="$HOME/nginx/sbin/nginx" prove -r t/
-
-  dynamic:
-    name: loadable module
-    needs: pins
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+        stream: [ssl, dynamic, plain, none]
 
     steps:
       - uses: actions/checkout@v7
@@ -70,15 +87,16 @@ jobs:
       - uses: ./.github/actions/setup
 
       - name: Build the module as a loadable object
-        run: ci/build.sh '${{ needs.pins.outputs.version }}' "$HOME/nginx" dynamic
+        env:
+          CI_STREAM: ${{ matrix.stream }}
+        run: ci/build.sh '${{ matrix.nginx }}' "$HOME/nginx" dynamic
 
       - name: Run the test suite against the loaded modules
         run: |
-          mods=
-          for so in "$HOME"/nginx/modules/*.so; do
-            mods="$mods $so"
-          done
-          echo "loading:$mods"
+          # in load order: a loadable stream, the http part with the core
+          # both parts use, then the stream part
+          mods=$(ci/modules.sh "$HOME/nginx")
+          echo "loading: $mods"
           TEST_NGINX_LOAD_MODULES="$mods" \
             TEST_NGINX_NO_SHUFFLE=1 \
             TEST_NGINX_BINARY="$HOME/nginx/sbin/nginx" prove -r t/

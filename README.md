@@ -29,7 +29,8 @@
 Warns in the error log before a certificate runs out, provides the days
 left as a variable, and answers a scraper with the inventory of every
 certificate: when the loaded one runs out, when the one on disk does, and
-whether the two are still the same.
+whether the two are still the same.  The certificates of `http` and of
+`stream` servers alike.
 
 nginx says nothing about an expiring certificate.  It loads the file, serves
 it until the last second and then presents a certificate the client refuses,
@@ -66,6 +67,18 @@ http {
         }
     }
 }
+
+stream {
+    log_format tls "$remote_addr $ssl_expiry_days";
+
+    server {
+        listen 993 ssl;
+        ssl_certificate     /usr/local/etc/ssl/imap.crt;
+        ssl_certificate_key /usr/local/etc/ssl/imap.key;
+        access_log /var/log/nginx/imap.log tls;
+        proxy_pass 127.0.0.1:143;
+    }
+}
 ```
 
 The error log then carries, at worker start and on every check:
@@ -82,7 +95,7 @@ The error log then carries, at worker start and on every check:
 
 **syntax:** `cert_expiry_warn <time>`
 **default:** `14d`
-**context:** `http`
+**context:** `http`, `stream`
 
 Below this much remaining time a certificate is reported at warn level.  An
 expired one is reported at error level regardless of this setting, one with
@@ -93,11 +106,21 @@ inventory.
 
 **syntax:** `cert_expiry_check <time>`
 **default:** `12h`
-**context:** `http`
+**context:** `http`, `stream`
 
 How often the certificates are looked at again, at least one second.
 Without it a server running for months would keep reporting the state of the
 morning it started.
+
+Both settings hold for every certificate, of `http` and `stream` servers
+alike: one worker checks them all on one timer.  Either block may carry
+them, so that a configuration without an `http` block can set them too.
+Given in both, they have to be the same, and a different value is refused
+when the configuration is read:
+
+```
+[emerg] "cert_expiry_check" differs from the one in the http block, one value covers every certificate
+```
 
 ### `cert_expiry_status`
 
@@ -130,11 +153,15 @@ towards the past, so a certificate that expired an hour ago reports `-1` and
 never `0`.  Not found on a connection without TLS, which a log format shows
 as `-`.
 
+The same in a `stream` block, for the session: a `log_format` there can
+carry it, and so can `return` or anything else that takes variables.
+
 ## Inventory
 
-One sample per watched file and metric, labelled with the path as the
-configuration names it after the prefix is applied.  Every value is a
-gauge.
+One sample per watched file, block and metric, labelled with the path as
+the configuration names it after the prefix is applied and with
+`context`, `http` or `stream`, for the block whose servers name it.  Every
+value is a gauge.
 
 | metric | meaning |
 |---|---|
@@ -145,15 +172,32 @@ gauge.
 | `nginx_cert_expiry_last_check_timestamp_seconds` | When the file was last looked at. |
 | `nginx_cert_expiry_last_success_timestamp_seconds` | When the file was last read successfully. |
 | `nginx_cert_expiry_check_interval_seconds` | `cert_expiry_check`, without labels, so that a stale check is easy to spot. |
-| `nginx_cert_expiry_not_inventoried` | `1` for every certificate the module cannot watch, with `reason`, `certificate` and the `config_file` and `config_line` of the server block that names it. |
+| `nginx_cert_expiry_not_inventoried` | `1` for every certificate the module cannot watch, with `context`, `reason`, `certificate` and the `config_file` and `config_line` of the server block that names it. |
 
 ```
-nginx_cert_expiry_loaded_not_after_timestamp_seconds{file="/usr/local/etc/ssl/shop.crt"} 1800542833
-nginx_cert_expiry_file_not_after_timestamp_seconds{file="/usr/local/etc/ssl/shop.crt"} 1808318833
-nginx_cert_expiry_file_readable{file="/usr/local/etc/ssl/shop.crt"} 1
-nginx_cert_expiry_reload_pending{file="/usr/local/etc/ssl/shop.crt"} 1
-nginx_cert_expiry_not_inventoried{reason="variables",certificate="/usr/local/etc/ssl/$ssl_server_name.crt",config_file="/usr/local/etc/nginx/nginx.conf",config_line="57"} 1
+nginx_cert_expiry_loaded_not_after_timestamp_seconds{context="http",file="/usr/local/etc/ssl/shop.crt"} 1800542833
+nginx_cert_expiry_loaded_not_after_timestamp_seconds{context="stream",file="/usr/local/etc/ssl/shop.crt"} 1800542833
+nginx_cert_expiry_file_not_after_timestamp_seconds{context="http",file="/usr/local/etc/ssl/shop.crt"} 1808318833
+nginx_cert_expiry_file_not_after_timestamp_seconds{context="stream",file="/usr/local/etc/ssl/shop.crt"} 1808318833
+nginx_cert_expiry_file_readable{context="http",file="/usr/local/etc/ssl/shop.crt"} 1
+nginx_cert_expiry_file_readable{context="stream",file="/usr/local/etc/ssl/shop.crt"} 1
+nginx_cert_expiry_reload_pending{context="http",file="/usr/local/etc/ssl/shop.crt"} 1
+nginx_cert_expiry_reload_pending{context="stream",file="/usr/local/etc/ssl/shop.crt"} 1
+nginx_cert_expiry_not_inventoried{context="stream",reason="variables",certificate="/usr/local/etc/ssl/$ssl_server_name.crt",config_file="/usr/local/etc/nginx/nginx.conf",config_line="57"} 1
 ```
+
+A file named by an `http` and by a `stream` server is loaded twice, into an
+SSL context of each block, so it has two loaded sides and gets a sample of
+each.  The disk side is the same read for both and is written for both:
+every family of a file then carries the same labels, and
+`file_not_after - loaded_not_after` matches sample for sample without
+`on()` or `group_left`.  A file named in one block only has the samples of
+that block.
+
+A reload reads both blocks at once and loads the file into both from the
+same read, so the two loaded sides of one file do not drift apart.  What a
+reload can change is which blocks name the file; the samples of a block
+that no longer names it are gone after the reload.
 
 The loaded certificate is taken from the SSL context nginx built, by the
 name nginx gives every certificate it loads, and not from a read of the
@@ -175,9 +219,13 @@ so that an odd file name cannot break the answer.
 One worker checks, as it is the one that logs, and writes what it found to
 a small shared memory zone that every worker answers from, so a scrape
 gets the same inventory whichever worker takes it.  The zone exists only
-where `cert_expiry_status` is set and a certificate is watched, and every
-configuration gets a fresh one, so the workers of the old configuration
-never write into the zone of the new one.
+where `cert_expiry_status` is set, and every configuration gets a fresh
+one, so the workers of the old configuration never write into the zone of
+the new one.
+
+`cert_expiry_status` is an `http` location, and it lists the certificates
+of the `stream` servers of the same configuration.  A configuration
+without an `http` block still logs, but has no inventory to scrape.
 
 Alerting rules:
 
@@ -188,28 +236,36 @@ groups:
       - alert: CertificateExpiresSoon
         expr: nginx_cert_expiry_loaded_not_after_timestamp_seconds - time() < 14 * 86400
         annotations:
-          summary: "{{ $labels.file }} as loaded runs out within 14 days"
+          summary: "{{ $labels.file }} as loaded into {{ $labels.context }} runs out within 14 days"
 
       - alert: CertificateReloadPending
         expr: nginx_cert_expiry_reload_pending == 1
         for: 1h
         annotations:
-          summary: "{{ $labels.file }} was renewed on disk and is not loaded"
+          summary: "{{ $labels.file }} was renewed on disk and is not loaded into {{ $labels.context }}"
 
+      # the disk side is the same for both blocks, so one alert per file
       - alert: CertificateFileUnreadable
-        expr: nginx_cert_expiry_file_readable == 0
+        expr: max by (instance, job, file) (nginx_cert_expiry_file_readable) == 0
         for: 1h
         annotations:
           summary: "the workers cannot read {{ $labels.file }}, the disk side is blind"
 
       - alert: CertificateCheckStale
         expr: >
-          (time() - nginx_cert_expiry_last_check_timestamp_seconds)
+          max by (instance, job, file)
+            (time() - nginx_cert_expiry_last_check_timestamp_seconds)
             > on(instance, job) group_left()
           (2 * nginx_cert_expiry_check_interval_seconds)
         annotations:
           summary: "{{ $labels.file }} has not been checked for two intervals"
 ```
+
+The first two keep one alert per block, since each block has a loaded
+side of its own.  Rules written for 0.1.2, before the `context` label,
+still select the same samples, but now see two of them for a file named in
+both blocks: a rule that aggregates or joins by `file` needs `context` in
+its `by` or `on` list, or a `max by (file)` as above.
 
 A certificate that only root may read leaves `file_readable` at `0` for
 good: the master reads it on every reload, the worker can never read it in
@@ -219,9 +275,12 @@ readable for the group of the worker user lets the check see a renewal.
 
 ## Scope
 
-Every file named by an `ssl_certificate` in an `http` server is read once,
-however many servers share it.  A certificate of a `stream` server is not
-watched.
+Every file named by an `ssl_certificate` in an `http` or a `stream` server
+is read once, however many servers of either block share it.  The log
+lines are the same for both, one per file, and come from the same worker
+on the same timer.  A `stream` block is watched without an `http` block,
+and an `http` block without `cert_expiry_status`: the log lines do not
+depend on the inventory.
 
 The dates are read first by the master process, when the configuration is
 read: that is where the privileges of the user who started nginx still
@@ -238,9 +297,10 @@ holds, is reported as being on that fence.
 Not watched, and noted at info level when the configuration is read: a
 certificate whose path contains variables, since the file is known only once
 a handshake has named a server, and one given as `data:`, since that names
-no file at all.  Both are listed by `cert_expiry_status` as not
-inventoried, so that an empty inventory is never mistaken for a complete
-one.  `$ssl_expiry_days` still answers for those connections.  nginx knows
+no file at all, in `http` and `stream` servers alike.  Both are listed by
+`cert_expiry_status` as not inventoried, so that an empty inventory is
+never mistaken for a complete one.  `$ssl_expiry_days` still answers for
+those connections.  nginx knows
 `engine:` and `store:` for keys only; a certificate named so is a file of
 that name below the prefix, nginx loads it as one, and it is watched like
 any other.
@@ -265,6 +325,7 @@ The module requires an nginx with TLS:
 
 ```sh
 ./configure --with-http_ssl_module \
+    --with-stream --with-stream_ssl_module \
     --add-module=/path/to/nginx-cert-expiry-module
 ```
 
@@ -272,12 +333,46 @@ or as a loadable module
 
 ```sh
 ./configure --with-http_ssl_module \
+    --with-stream --with-stream_ssl_module \
     --add-dynamic-module=/path/to/nginx-cert-expiry-module
 ```
 
-with `load_module modules/ngx_http_cert_expiry_module.so;` in the main
-context.  A build without `--with-http_ssl_module` is rejected at configure
-time.
+The stream part is built where nginx has `--with-stream_ssl_module`, and
+left out otherwise; a build without stream, or with stream and without
+stream_ssl, carries the http part alone.  A build without
+`--with-http_ssl_module` is rejected at configure time, also when it has
+stream_ssl: the part both blocks share is built with the http part, the
+inventory is answered over http, and an nginx with TLS in `stream` but not
+in `http` would need a second layout of the loadable objects for a build
+that is rare.
+
+A loadable build makes two objects, loaded in this order:
+
+```nginx
+load_module modules/ngx_http_cert_expiry_module.so;
+load_module modules/ngx_stream_cert_expiry_module.so;
+```
+
+The first one is the http part together with the part both share, and it
+keeps the name it had before there was a stream part, so a configuration
+written for an earlier release loads unchanged.  The second one is the
+stream part and needs the first.  A stream built as loadable,
+`--with-stream=dynamic`, cannot carry a module built into the binary, so
+the stream part is then always a loadable object, also with
+`--add-module`, and is loaded after `ngx_stream_module.so`:
+
+```nginx
+load_module modules/ngx_stream_module.so;
+load_module modules/ngx_http_cert_expiry_module.so;   # unless built in
+load_module modules/ngx_stream_cert_expiry_module.so;
+```
+
+Loaded without the stream part, nginx says so once per configuration where
+a `stream` block exists, since its certificates would go unwatched:
+
+```
+[warn] cert_expiry: ngx_stream_cert_expiry_module is not loaded, the certificates of the stream block are not watched
+```
 
 ## Testing
 
@@ -289,16 +384,26 @@ ci/reload.sh /tmp/nginx-test/sbin/nginx
 PROMTOOL=/path/to/promtool ci/inventory.sh /tmp/nginx-test/sbin/nginx
 ```
 
+`ci/build.sh` takes `CI_STREAM=ssl|dynamic|plain|none` for the stream
+part of the build, `ssl` by default, and `ci/modules.sh` prints the
+loadable objects of a build in load order, for `TEST_NGINX_LOAD_MODULES`
+and the drivers.
+
 `ci/expiry.sh` signs three certificates through a local CA, one three days
 from its end, one with a year, one that expired five days ago, and reads
-back what the module reports about each.
+back what the module reports about each.  Where nginx has stream_ssl it
+does the same for stream servers, reads `$ssl_expiry_days` from the log of
+a stream server carrying an RSA and an ECDSA certificate, once over each,
+and runs a configuration that has a stream block and no http block.
 
 `ci/inventory.sh` needs sudo without a password: it starts the master as
 root and four workers as the calling user, renews a certificate on disk,
 reloads, makes one certificate root's alone, names one with variables and
 one with a quote, a backslash, a line feed and a stray byte, and checks
 after every step that each of the four workers gives the same answer and
-that promtool accepts it.
+that promtool accepts it.  Where nginx has stream_ssl, stream servers go
+through the same, one file is named by an http and a stream server both,
+and a last reload takes that file away from the stream server.
 
 ## License
 
