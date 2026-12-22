@@ -47,18 +47,55 @@
 /* a timer of zero fires on every turn of the event loop */
 #define NGX_HTTP_CERT_EXPIRY_MIN_CHECK 1000
 
+#define NGX_HTTP_CERT_EXPIRY_SHA256    32
+
+
+/*
+ * What the last look at a file found.  It holds no pointer, because it is
+ * what the checking worker copies into shared memory for the others.
+ */
+typedef struct {
+    int64_t       not_after;    /* of the certificate in the file */
+    time_t        checked;      /* when the file was last looked at */
+    time_t        read;         /* when it was last read, 0 for never */
+    ngx_uint_t    readable;     /* the last look could read it */
+    u_char        sha256[NGX_HTTP_CERT_EXPIRY_SHA256];
+} ngx_http_cert_expiry_disk_t;
+
 
 typedef struct {
     ngx_str_t     name;         /* the file, as the configuration names it */
     time_t        expires;      /* when it runs out, read in the master */
     ngx_uint_t    valid;        /* the file could be read */
+
+    ngx_http_cert_expiry_disk_t  disk;
+
+    /* the certificate nginx took from this file into its SSL_CTX */
+    int64_t       loaded_not_after;
+    ngx_uint_t    loaded;
+    u_char        loaded_sha256[NGX_HTTP_CERT_EXPIRY_SHA256];
 } ngx_http_cert_expiry_cert_t;
+
+
+/* a certificate that names no file this module could look at */
+typedef struct {
+    ngx_str_t     reason;
+    ngx_str_t     certificate;  /* the directive's text, or its prefix */
+    ngx_str_t     file;         /* the server block that names it */
+    ngx_uint_t    line;
+} ngx_http_cert_expiry_skip_t;
 
 
 typedef struct {
     ngx_array_t  *certs;        /* of ngx_http_cert_expiry_cert_t */
+    ngx_array_t  *skipped;      /* of ngx_http_cert_expiry_skip_t */
     ngx_msec_t    interval;     /* how often the check runs again */
     time_t        warn;         /* warn below this many seconds left */
+
+    ngx_uint_t    status;       /* a location serves the inventory */
+
+    ngx_slab_pool_t              *shpool;
+    ngx_http_cert_expiry_disk_t  *shared;   /* one per entry of certs */
 } ngx_http_cert_expiry_main_conf_t;
 
 
@@ -77,7 +114,23 @@ static void ngx_http_cert_expiry_check(
     ngx_uint_t reread);
 static time_t ngx_http_cert_expiry_days(int days, int seconds);
 static ngx_int_t ngx_http_cert_expiry_read(ngx_str_t *file, time_t *expires,
-    ngx_log_t *log, ngx_uint_t quiet);
+    ngx_http_cert_expiry_disk_t *disk, ngx_log_t *log, ngx_uint_t quiet);
+static ngx_int_t ngx_http_cert_expiry_identify(X509 *cert,
+    int64_t *not_after, u_char *sha256);
+static void ngx_http_cert_expiry_publish(
+    ngx_http_cert_expiry_main_conf_t *cemcf);
+static void ngx_http_cert_expiry_loaded(ngx_http_cert_expiry_cert_t *cert,
+    ngx_ssl_t *ssl);
+static ngx_int_t ngx_http_cert_expiry_skip(
+    ngx_http_cert_expiry_main_conf_t *cemcf, char *reason,
+    ngx_str_t *certificate, ngx_http_core_srv_conf_t *cscf);
+static ngx_int_t ngx_http_cert_expiry_init_zone(ngx_shm_zone_t *shm_zone,
+    void *data);
+static char *ngx_http_cert_expiry_status(ngx_conf_t *cf, ngx_command_t *cmd,
+    void *conf);
+static ngx_int_t ngx_http_cert_expiry_status_handler(ngx_http_request_t *r);
+static size_t ngx_http_cert_expiry_escaped(ngx_str_t *value);
+static u_char *ngx_http_cert_expiry_escape(u_char *p, ngx_str_t *value);
 
 
 static ngx_command_t  ngx_http_cert_expiry_commands[] = {
@@ -94,6 +147,13 @@ static ngx_command_t  ngx_http_cert_expiry_commands[] = {
       ngx_conf_set_msec_slot,
       NGX_HTTP_MAIN_CONF_OFFSET,
       offsetof(ngx_http_cert_expiry_main_conf_t, interval),
+      NULL },
+
+    { ngx_string("cert_expiry_status"),
+      NGX_HTTP_LOC_CONF|NGX_CONF_NOARGS,
+      ngx_http_cert_expiry_status,
+      0,
+      0,
       NULL },
 
       ngx_null_command
@@ -144,6 +204,9 @@ static ngx_connection_t  ngx_http_cert_expiry_dumb;
 
 static ngx_str_t  ngx_http_cert_expiry_name =
     ngx_string("ssl_expiry_days");
+
+static ngx_str_t  ngx_http_cert_expiry_zone =
+    ngx_string("cert_expiry");
 
 
 /*
@@ -255,8 +318,8 @@ ngx_http_cert_expiry_days(int days, int seconds)
  * quiet when it may not, which is what "quiet" is for.
  */
 static ngx_int_t
-ngx_http_cert_expiry_read(ngx_str_t *file, time_t *expires, ngx_log_t *log,
-    ngx_uint_t quiet)
+ngx_http_cert_expiry_read(ngx_str_t *file, time_t *expires,
+    ngx_http_cert_expiry_disk_t *disk, ngx_log_t *log, ngx_uint_t quiet)
 {
     BIO        *bio;
     X509       *cert;
@@ -289,7 +352,11 @@ ngx_http_cert_expiry_read(ngx_str_t *file, time_t *expires, ngx_log_t *log,
 
     notafter = X509_getm_notAfter(cert);
 
-    if (notafter == NULL || !ASN1_TIME_diff(&days, &seconds, NULL, notafter)) {
+    if (notafter == NULL
+        || !ASN1_TIME_diff(&days, &seconds, NULL, notafter)
+        || ngx_http_cert_expiry_identify(cert, &disk->not_after, disk->sha256)
+           != NGX_OK)
+    {
         ERR_clear_error();
         ngx_log_error(level, log, 0,
                       "cert_expiry: \"%V\" has no readable notAfter", file);
@@ -323,12 +390,57 @@ ngx_http_cert_expiry_read(ngx_str_t *file, time_t *expires, ngx_log_t *log,
 }
 
 
+/*
+ * The notAfter as a Unix time, to the second, and a digest of the whole
+ * certificate.
+ *
+ * The time is the distance from the epoch and not from the clock: two
+ * reads of the same certificate a second apart have to give the same
+ * number, or the loaded certificate and the one on disk could never be
+ * shown as equal.  The digest is what tells a renewal from the certificate
+ * it replaces, since a reissue need not move the notAfter at all.
+ */
+static ngx_int_t
+ngx_http_cert_expiry_identify(X509 *cert, int64_t *not_after, u_char *sha256)
+{
+    int           days, seconds, rc;
+    unsigned int  len;
+    ASN1_TIME    *epoch;
+
+    epoch = ASN1_TIME_set(NULL, 0);
+    if (epoch == NULL) {
+        return NGX_ERROR;
+    }
+
+    rc = ASN1_TIME_diff(&days, &seconds, epoch, X509_get0_notAfter(cert));
+
+    ASN1_TIME_free(epoch);
+
+    if (!rc) {
+        return NGX_ERROR;
+    }
+
+    *not_after = (int64_t) days * 86400 + seconds;
+
+    len = NGX_HTTP_CERT_EXPIRY_SHA256;
+
+    if (!X509_digest(cert, EVP_sha256(), sha256, &len)
+        || len != NGX_HTTP_CERT_EXPIRY_SHA256)
+    {
+        return NGX_ERROR;
+    }
+
+    return NGX_OK;
+}
+
+
 static void
 ngx_http_cert_expiry_check(ngx_http_cert_expiry_main_conf_t *cemcf,
     ngx_log_t *log, ngx_uint_t reread)
 {
     time_t                        left, ago, expires;
     ngx_uint_t                    i;
+    ngx_http_cert_expiry_disk_t   disk;
     ngx_http_cert_expiry_cert_t  *cert;
 
     if (cemcf->certs == NULL) {
@@ -348,12 +460,25 @@ ngx_http_cert_expiry_check(ngx_http_cert_expiry_main_conf_t *cemcf,
          * again where that is possible, and the date from the master stands
          * where it is not.
          */
-        if (reread
-            && ngx_http_cert_expiry_read(&cert[i].name, &expires, log, 1)
-               == NGX_OK)
-        {
-            cert[i].expires = expires;
-            cert[i].valid = 1;
+        if (reread) {
+            cert[i].disk.checked = ngx_time();
+
+            if (ngx_http_cert_expiry_read(&cert[i].name, &expires, &disk,
+                                          log, 1)
+                == NGX_OK)
+            {
+                cert[i].expires = expires;
+                cert[i].valid = 1;
+
+                cert[i].disk.not_after = disk.not_after;
+                cert[i].disk.read = cert[i].disk.checked;
+                cert[i].disk.readable = 1;
+                ngx_memcpy(cert[i].disk.sha256, disk.sha256,
+                           NGX_HTTP_CERT_EXPIRY_SHA256);
+
+            } else {
+                cert[i].disk.readable = 0;
+            }
         }
 
         if (!cert[i].valid) {
@@ -384,6 +509,39 @@ ngx_http_cert_expiry_check(ngx_http_cert_expiry_main_conf_t *cemcf,
                       "certificate \"%V\" is good for %T more days",
                       &cert[i].name, (time_t) (left / 86400));
     }
+
+    if (reread) {
+        ngx_http_cert_expiry_publish(cemcf);
+    }
+}
+
+
+/*
+ * Hand what this process found to every other worker.  One worker checks,
+ * so without this a scrape answered by any other one would show the dates
+ * of the moment the configuration was read: a renewal seen by the checking
+ * worker would be visible or not depending on which worker took the
+ * connection.
+ */
+static void
+ngx_http_cert_expiry_publish(ngx_http_cert_expiry_main_conf_t *cemcf)
+{
+    ngx_uint_t                    i;
+    ngx_http_cert_expiry_cert_t  *cert;
+
+    if (cemcf->shared == NULL) {
+        return;
+    }
+
+    cert = cemcf->certs->elts;
+
+    ngx_shmtx_lock(&cemcf->shpool->mutex);
+
+    for (i = 0; i < cemcf->certs->nelts; i++) {
+        cemcf->shared[i] = cert[i].disk;
+    }
+
+    ngx_shmtx_unlock(&cemcf->shpool->mutex);
 }
 
 
@@ -443,8 +601,16 @@ ngx_http_cert_expiry_init_module(ngx_cycle_t *cycle)
     for (i = 0; i < cemcf->certs->nelts; i++) {
         cert[i].valid = (ngx_http_cert_expiry_read(&cert[i].name,
                                                    &cert[i].expires,
+                                                   &cert[i].disk,
                                                    cycle->log, 0) == NGX_OK);
+
+        cert[i].disk.checked = ngx_time();
+        cert[i].disk.readable = cert[i].valid;
+        cert[i].disk.read = cert[i].valid ? cert[i].disk.checked : 0;
     }
+
+    /* the zone already exists here, the cycle maps it before this runs */
+    ngx_http_cert_expiry_publish(cemcf);
 
     return NGX_OK;
 }
@@ -464,7 +630,8 @@ ngx_http_cert_expiry_init_process(ngx_cycle_t *cycle)
 
     /*
      * One worker reports: every worker writing the same line would say the
-     * same thing once per worker.
+     * same thing once per worker.  It is also the one that checks, and
+     * the others answer cert_expiry_status from what it publishes.
      */
     if (ngx_process == NGX_PROCESS_WORKER && ngx_worker != 0) {
         return NGX_OK;
@@ -539,8 +706,10 @@ ngx_http_cert_expiry_init_main_conf(ngx_conf_t *cf, void *conf)
 static ngx_int_t
 ngx_http_cert_expiry_postconf(ngx_conf_t *cf)
 {
-    ngx_str_t                         *values, full;
-    ngx_uint_t                         i, j, k, seen;
+    size_t                             size;
+    ngx_str_t                         *values, full, data;
+    ngx_uint_t                         i, j, k;
+    ngx_shm_zone_t                    *shm_zone;
     ngx_http_ssl_srv_conf_t           *sscf;
     ngx_http_core_srv_conf_t         **cscfp;
     ngx_http_core_main_conf_t         *cmcf;
@@ -557,6 +726,12 @@ ngx_http_cert_expiry_postconf(ngx_conf_t *cf)
         return NGX_ERROR;
     }
 
+    cemcf->skipped = ngx_array_create(cf->pool, 1,
+                                      sizeof(ngx_http_cert_expiry_skip_t));
+    if (cemcf->skipped == NULL) {
+        return NGX_ERROR;
+    }
+
     cscfp = cmcf->servers.elts;
 
     for (i = 0; i < cmcf->servers.nelts; i++) {
@@ -567,26 +742,39 @@ ngx_http_cert_expiry_postconf(ngx_conf_t *cf)
             continue;
         }
 
+        values = sscf->certificates->elts;
+
         if (sscf->certificate_values != NULL) {
             /*
              * The file name carries variables and is known only once a
              * handshake has named a server.  The literal text of the
              * directive names no file, so there is nothing to read here.
+             * A variable in the key alone does the same: nginx then loads
+             * every certificate of the server per handshake.
              */
             ngx_conf_log_error(NGX_LOG_INFO, cf, 0,
                                "cert_expiry: a certificate given with "
                                "variables is not watched");
+
+            for (j = 0; j < sscf->certificates->nelts; j++) {
+                if (ngx_http_cert_expiry_skip(cemcf, "variables",
+                                              &values[j], cscfp[i])
+                    != NGX_OK)
+                {
+                    return NGX_ERROR;
+                }
+            }
+
             continue;
         }
-
-        values = sscf->certificates->elts;
 
         for (j = 0; j < sscf->certificates->nelts; j++) {
 
             /*
              * nginx takes a certificate inline as well, "data:...".  That
              * names no file, so there is nothing here to open and a date
-             * to read.
+             * to read.  Only the prefix goes into the inventory: the rest
+             * is the certificate itself.
              *
              * "engine:" and "store:" are forms of a key only.  A
              * certificate named so is a file of that name below the
@@ -597,6 +785,16 @@ ngx_http_cert_expiry_postconf(ngx_conf_t *cf)
                 ngx_conf_log_error(NGX_LOG_INFO, cf, 0,
                                    "cert_expiry: a certificate that is not "
                                    "a file is not watched");
+
+                ngx_str_set(&data, "data:");
+
+                if (ngx_http_cert_expiry_skip(cemcf, "data", &data,
+                                              cscfp[i])
+                    != NGX_OK)
+                {
+                    return NGX_ERROR;
+                }
+
                 continue;
             }
 
@@ -606,7 +804,6 @@ ngx_http_cert_expiry_postconf(ngx_conf_t *cf)
                 return NGX_ERROR;
             }
 
-            seen = 0;
             cert = cemcf->certs->elts;
 
             for (k = 0; k < cemcf->certs->nelts; k++) {
@@ -614,24 +811,552 @@ ngx_http_cert_expiry_postconf(ngx_conf_t *cf)
                     && ngx_strncmp(cert[k].name.data, full.data, full.len)
                        == 0)
                 {
-                    seen = 1;
                     break;
                 }
             }
 
-            if (seen) {
-                continue;
+            if (k < cemcf->certs->nelts) {
+                cert = &cert[k];
+
+            } else {
+                cert = ngx_array_push(cemcf->certs);
+                if (cert == NULL) {
+                    return NGX_ERROR;
+                }
+
+                ngx_memzero(cert, sizeof(ngx_http_cert_expiry_cert_t));
+                cert->name = full;
             }
 
-            cert = ngx_array_push(cemcf->certs);
-            if (cert == NULL) {
-                return NGX_ERROR;
+            if (!cert->loaded) {
+                ngx_http_cert_expiry_loaded(cert, &sscf->ssl);
             }
-
-            ngx_memzero(cert, sizeof(ngx_http_cert_expiry_cert_t));
-            cert->name = full;
         }
     }
 
+    if (!cemcf->status || cemcf->certs->nelts == 0) {
+        return NGX_OK;
+    }
+
+    /*
+     * One worker checks, and every worker may be asked: the result has to
+     * be where all of them can read it.
+     *
+     * Never reused across a reload.  A worker of the old generation keeps
+     * running its timer until it has served its last connection, and it
+     * would go on writing its own list into a zone the new generation had
+     * laid out for another one.
+     */
+    size = 8 * ngx_pagesize
+           + ngx_align(cemcf->certs->nelts
+                       * sizeof(ngx_http_cert_expiry_disk_t), ngx_pagesize);
+
+    shm_zone = ngx_shared_memory_add(cf, &ngx_http_cert_expiry_zone, size,
+                                     &ngx_http_cert_expiry_module);
+    if (shm_zone == NULL) {
+        return NGX_ERROR;
+    }
+
+    shm_zone->init = ngx_http_cert_expiry_init_zone;
+    shm_zone->data = cemcf;
+    shm_zone->noreuse = 1;
+
     return NGX_OK;
+}
+
+
+/*
+ * The certificate nginx loaded from this file, found by the name nginx
+ * itself hangs on every certificate it puts into a context.  That is what
+ * the server presents, read at the same moment nginx read it, and it holds
+ * for a server with an RSA and an ECDSA certificate as much as for one
+ * with a single file.
+ */
+static void
+ngx_http_cert_expiry_loaded(ngx_http_cert_expiry_cert_t *cert,
+    ngx_ssl_t *ssl)
+{
+    char        *name;
+    X509       **x509;
+    ngx_uint_t   i;
+
+    x509 = ssl->certs.elts;
+
+    for (i = 0; i < ssl->certs.nelts; i++) {
+
+        name = X509_get_ex_data(x509[i], ngx_ssl_certificate_name_index);
+
+        if (name == NULL
+            || ngx_strlen(name) != cert->name.len
+            || ngx_strncmp(name, cert->name.data, cert->name.len) != 0)
+        {
+            continue;
+        }
+
+        if (ngx_http_cert_expiry_identify(x509[i], &cert->loaded_not_after,
+                                          cert->loaded_sha256)
+            == NGX_OK)
+        {
+            cert->loaded = 1;
+
+        } else {
+            ERR_clear_error();
+        }
+
+        return;
+    }
+}
+
+
+/*
+ * A certificate the inventory cannot cover is listed as such, with the
+ * server block that names it, so that an empty inventory is never taken
+ * for a complete one.
+ */
+static ngx_int_t
+ngx_http_cert_expiry_skip(ngx_http_cert_expiry_main_conf_t *cemcf,
+    char *reason, ngx_str_t *certificate, ngx_http_core_srv_conf_t *cscf)
+{
+    ngx_str_t                     why, file;
+    ngx_uint_t                    i;
+    ngx_http_cert_expiry_skip_t  *skip;
+
+    why.data = (u_char *) reason;
+    why.len = ngx_strlen(reason);
+
+    file.data = cscf->file_name;
+    file.len = file.data ? ngx_strlen(file.data) : 0;
+
+    skip = cemcf->skipped->elts;
+
+    for (i = 0; i < cemcf->skipped->nelts; i++) {
+        if (skip[i].line == cscf->line
+            && skip[i].file.data == file.data
+            && skip[i].reason.len == why.len
+            && ngx_strncmp(skip[i].reason.data, why.data, why.len) == 0
+            && skip[i].certificate.len == certificate->len
+            && ngx_strncmp(skip[i].certificate.data, certificate->data,
+                           certificate->len)
+               == 0)
+        {
+            return NGX_OK;
+        }
+    }
+
+    skip = ngx_array_push(cemcf->skipped);
+    if (skip == NULL) {
+        return NGX_ERROR;
+    }
+
+    skip->reason = why;
+    skip->certificate = *certificate;
+    skip->file = file;
+    skip->line = cscf->line;
+
+    return NGX_OK;
+}
+
+
+static ngx_int_t
+ngx_http_cert_expiry_init_zone(ngx_shm_zone_t *shm_zone, void *data)
+{
+    ngx_slab_pool_t                   *shpool;
+    ngx_http_cert_expiry_main_conf_t  *cemcf;
+
+    /* data is the previous generation's; the zone is never reused */
+
+    cemcf = shm_zone->data;
+    shpool = (ngx_slab_pool_t *) shm_zone->shm.addr;
+
+    cemcf->shared = ngx_slab_calloc(shpool, cemcf->certs->nelts
+                                        * sizeof(ngx_http_cert_expiry_disk_t));
+    if (cemcf->shared == NULL) {
+        return NGX_ERROR;
+    }
+
+    cemcf->shpool = shpool;
+
+    return NGX_OK;
+}
+
+
+static char *
+ngx_http_cert_expiry_status(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
+{
+    ngx_http_core_loc_conf_t          *clcf;
+    ngx_http_cert_expiry_main_conf_t  *cemcf;
+
+    clcf = ngx_http_conf_get_module_loc_conf(cf, ngx_http_core_module);
+    clcf->handler = ngx_http_cert_expiry_status_handler;
+
+    cemcf = ngx_http_conf_get_module_main_conf(cf,
+                                               ngx_http_cert_expiry_module);
+    cemcf->status = 1;
+
+    return NGX_CONF_OK;
+}
+
+
+/*
+ * The metric families, in the order they are written.  The first six
+ * carry one sample per watched file.
+ */
+#define NGX_HTTP_CERT_EXPIRY_LOADED     0
+#define NGX_HTTP_CERT_EXPIRY_FILE       1
+#define NGX_HTTP_CERT_EXPIRY_READABLE   2
+#define NGX_HTTP_CERT_EXPIRY_PENDING    3
+#define NGX_HTTP_CERT_EXPIRY_CHECKED    4
+#define NGX_HTTP_CERT_EXPIRY_READ       5
+#define NGX_HTTP_CERT_EXPIRY_PER_FILE   6
+#define NGX_HTTP_CERT_EXPIRY_INTERVAL   6
+#define NGX_HTTP_CERT_EXPIRY_SKIPPED    7
+#define NGX_HTTP_CERT_EXPIRY_FAMILIES   8
+
+
+typedef struct {
+    ngx_str_t     name;
+    ngx_str_t     help;
+} ngx_http_cert_expiry_family_t;
+
+
+static ngx_http_cert_expiry_family_t  ngx_http_cert_expiry_families[] = {
+
+    { ngx_string("nginx_cert_expiry_loaded_not_after_timestamp_seconds"),
+      ngx_string("notAfter of the certificate nginx loaded from the file, "
+                 "as a Unix time.") },
+
+    { ngx_string("nginx_cert_expiry_file_not_after_timestamp_seconds"),
+      ngx_string("notAfter of the certificate in the file when it was last "
+                 "read, as a Unix time.") },
+
+    { ngx_string("nginx_cert_expiry_file_readable"),
+      ngx_string("1 if the last check could read the file, 0 if it could "
+                 "not.") },
+
+    { ngx_string("nginx_cert_expiry_reload_pending"),
+      ngx_string("1 if the file held another certificate than the loaded "
+                 "one when it was last read.") },
+
+    { ngx_string("nginx_cert_expiry_last_check_timestamp_seconds"),
+      ngx_string("When the file was last looked at, as a Unix time.") },
+
+    { ngx_string("nginx_cert_expiry_last_success_timestamp_seconds"),
+      ngx_string("When the file was last read, as a Unix time.") },
+
+    { ngx_string("nginx_cert_expiry_check_interval_seconds"),
+      ngx_string("Time between two checks, from cert_expiry_check.") },
+
+    { ngx_string("nginx_cert_expiry_not_inventoried"),
+      ngx_string("A certificate that names no file this module can watch, "
+                 "with the server block that names it.") }
+};
+
+
+#define NGX_HTTP_CERT_EXPIRY_NAME_MAX   64
+
+
+/*
+ * The inventory in the Prometheus text format.  Nothing here reads a
+ * file: the dates come from the last check, out of shared memory.
+ */
+static ngx_int_t
+ngx_http_cert_expiry_status_handler(ngx_http_request_t *r)
+{
+    u_char                            *p;
+    size_t                             len;
+    int64_t                            value;
+    ngx_int_t                          rc;
+    ngx_buf_t                         *b;
+    ngx_str_t                         *name;
+    ngx_uint_t                         i, f, n, present;
+    ngx_chain_t                        out;
+    ngx_table_elt_t                   *h;
+    ngx_http_cert_expiry_disk_t       *disk;
+    ngx_http_cert_expiry_cert_t       *cert;
+    ngx_http_cert_expiry_skip_t       *skip;
+    ngx_http_cert_expiry_main_conf_t  *cemcf;
+
+    if (!(r->method & (NGX_HTTP_GET|NGX_HTTP_HEAD))) {
+        h = ngx_list_push(&r->headers_out.headers);
+        if (h == NULL) {
+            return NGX_HTTP_INTERNAL_SERVER_ERROR;
+        }
+
+        h->hash = 1;
+        h->next = NULL;
+        ngx_str_set(&h->key, "Allow");
+        ngx_str_set(&h->value, "GET, HEAD");
+
+        return NGX_HTTP_NOT_ALLOWED;
+    }
+
+    rc = ngx_http_discard_request_body(r);
+
+    if (rc != NGX_OK) {
+        return rc;
+    }
+
+    cemcf = ngx_http_get_module_main_conf(r, ngx_http_cert_expiry_module);
+
+    n = cemcf->certs ? cemcf->certs->nelts : 0;
+    cert = n ? cemcf->certs->elts : NULL;
+    disk = NULL;
+
+    if (n) {
+        disk = ngx_palloc(r->pool, n * sizeof(ngx_http_cert_expiry_disk_t));
+        if (disk == NULL) {
+            return NGX_HTTP_INTERNAL_SERVER_ERROR;
+        }
+
+        /* a copy, so that the lock is held for that and not the writing */
+
+        if (cemcf->shared) {
+            ngx_shmtx_lock(&cemcf->shpool->mutex);
+            ngx_memcpy(disk, cemcf->shared,
+                       n * sizeof(ngx_http_cert_expiry_disk_t));
+            ngx_shmtx_unlock(&cemcf->shpool->mutex);
+
+        } else {
+            for (i = 0; i < n; i++) {
+                disk[i] = cert[i].disk;
+            }
+        }
+    }
+
+    len = 0;
+
+    for (f = 0; f < NGX_HTTP_CERT_EXPIRY_FAMILIES; f++) {
+        len += sizeof("# HELP  \n# TYPE  gauge\n") - 1
+               + 2 * ngx_http_cert_expiry_families[f].name.len
+               + ngx_http_cert_expiry_families[f].help.len;
+    }
+
+    len += NGX_HTTP_CERT_EXPIRY_NAME_MAX + sizeof(" .000\n") - 1
+           + NGX_INT_T_LEN;
+
+    for (i = 0; i < n; i++) {
+        len += NGX_HTTP_CERT_EXPIRY_PER_FILE
+               * (NGX_HTTP_CERT_EXPIRY_NAME_MAX + sizeof("{file=\"\"} \n") - 1
+                  + ngx_http_cert_expiry_escaped(&cert[i].name)
+                  + NGX_INT64_LEN);
+    }
+
+    skip = cemcf->skipped ? cemcf->skipped->elts : NULL;
+
+    for (i = 0; skip && i < cemcf->skipped->nelts; i++) {
+        len += NGX_HTTP_CERT_EXPIRY_NAME_MAX
+               + sizeof("{reason=\"\",certificate=\"\",config_file=\"\","
+                        "config_line=\"\"} 1\n") - 1
+               + ngx_http_cert_expiry_escaped(&skip[i].reason)
+               + ngx_http_cert_expiry_escaped(&skip[i].certificate)
+               + ngx_http_cert_expiry_escaped(&skip[i].file)
+               + NGX_INT_T_LEN;
+    }
+
+    b = ngx_create_temp_buf(r->pool, len);
+    if (b == NULL) {
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
+
+    p = b->last;
+
+    for (f = 0; f < NGX_HTTP_CERT_EXPIRY_FAMILIES; f++) {
+
+        name = &ngx_http_cert_expiry_families[f].name;
+
+        p = ngx_sprintf(p, "# HELP %V %V\n# TYPE %V gauge\n",
+                        name, &ngx_http_cert_expiry_families[f].help, name);
+
+        if (f == NGX_HTTP_CERT_EXPIRY_INTERVAL) {
+            p = ngx_sprintf(p, "%V %M.%03M\n", name,
+                            cemcf->interval / 1000, cemcf->interval % 1000);
+            continue;
+        }
+
+        if (f == NGX_HTTP_CERT_EXPIRY_SKIPPED) {
+            for (i = 0; skip && i < cemcf->skipped->nelts; i++) {
+                p = ngx_sprintf(p, "%V{reason=\"", name);
+                p = ngx_http_cert_expiry_escape(p, &skip[i].reason);
+                p = ngx_cpymem(p, "\",certificate=\"",
+                               sizeof("\",certificate=\"") - 1);
+                p = ngx_http_cert_expiry_escape(p, &skip[i].certificate);
+                p = ngx_cpymem(p, "\",config_file=\"",
+                               sizeof("\",config_file=\"") - 1);
+                p = ngx_http_cert_expiry_escape(p, &skip[i].file);
+                p = ngx_sprintf(p, "\",config_line=\"%ui\"} 1\n",
+                                skip[i].line);
+            }
+
+            continue;
+        }
+
+        for (i = 0; i < n; i++) {
+
+            present = 1;
+            value = 0;
+
+            switch (f) {
+
+            case NGX_HTTP_CERT_EXPIRY_LOADED:
+                present = cert[i].loaded;
+                value = cert[i].loaded_not_after;
+                break;
+
+            case NGX_HTTP_CERT_EXPIRY_FILE:
+                present = (disk[i].read != 0);
+                value = disk[i].not_after;
+                break;
+
+            case NGX_HTTP_CERT_EXPIRY_READABLE:
+                value = disk[i].readable ? 1 : 0;
+                break;
+
+            case NGX_HTTP_CERT_EXPIRY_PENDING:
+                /* the whole certificate, a reissue may keep the date */
+                present = cert[i].loaded && disk[i].read != 0;
+                value = ngx_memcmp(cert[i].loaded_sha256, disk[i].sha256,
+                                   NGX_HTTP_CERT_EXPIRY_SHA256) != 0;
+                break;
+
+            case NGX_HTTP_CERT_EXPIRY_CHECKED:
+                present = (disk[i].checked != 0);
+                value = disk[i].checked;
+                break;
+
+            default: /* NGX_HTTP_CERT_EXPIRY_READ */
+                present = (disk[i].read != 0);
+                value = disk[i].read;
+                break;
+            }
+
+            if (!present) {
+                continue;
+            }
+
+            p = ngx_sprintf(p, "%V{file=\"", name);
+            p = ngx_http_cert_expiry_escape(p, &cert[i].name);
+            p = ngx_sprintf(p, "\"} %L\n", value);
+        }
+    }
+
+    b->last = p;
+    b->last_buf = (r == r->main) ? 1 : 0;
+    b->last_in_chain = 1;
+
+    r->headers_out.status = NGX_HTTP_OK;
+    r->headers_out.content_length_n = b->last - b->pos;
+
+    ngx_str_set(&r->headers_out.content_type, "text/plain; version=0.0.4");
+    r->headers_out.content_type_len = r->headers_out.content_type.len;
+    r->headers_out.content_type_lowcase = NULL;
+
+    rc = ngx_http_send_header(r);
+
+    if (rc == NGX_ERROR || rc > NGX_OK || r->header_only) {
+        return rc;
+    }
+
+    out.buf = b;
+    out.next = NULL;
+
+    return ngx_http_output_filter(r, &out);
+}
+
+
+/*
+ * A label value takes a backslash, a double quote and a line feed only as
+ * escapes, and has to be UTF-8.  A path is a string of bytes, so a byte
+ * that is not part of a UTF-8 sequence becomes U+FFFD: the label then
+ * differs from the name on disk in that byte, but the answer stays one a
+ * scraper can parse, and every other label in it stays readable.
+ */
+static size_t
+ngx_http_cert_expiry_escaped(ngx_str_t *value)
+{
+    u_char  *p, *last, *start;
+    size_t   len;
+
+    len = 0;
+    p = value->data;
+    last = p + value->len;
+
+    while (p < last) {
+
+        if (*p == '\\' || *p == '"' || *p == '\n') {
+            len += 2;
+            p++;
+            continue;
+        }
+
+        if (*p < 0x80) {
+            len++;
+            p++;
+            continue;
+        }
+
+        start = p;
+
+        if (ngx_utf8_decode(&p, last - p) > 0x10ffff) {
+            len += 3;
+            p = start + 1;
+            continue;
+        }
+
+        len += p - start;
+    }
+
+    return len;
+}
+
+
+static u_char *
+ngx_http_cert_expiry_escape(u_char *dst, ngx_str_t *value)
+{
+    u_char  *p, *last, *start;
+
+    p = value->data;
+    last = p + value->len;
+
+    while (p < last) {
+
+        switch (*p) {
+
+        case '\\':
+            *dst++ = '\\';
+            *dst++ = '\\';
+            p++;
+            continue;
+
+        case '"':
+            *dst++ = '\\';
+            *dst++ = '"';
+            p++;
+            continue;
+
+        case '\n':
+            *dst++ = '\\';
+            *dst++ = 'n';
+            p++;
+            continue;
+        }
+
+        if (*p < 0x80) {
+            *dst++ = *p++;
+            continue;
+        }
+
+        start = p;
+
+        if (ngx_utf8_decode(&p, last - p) > 0x10ffff) {
+            *dst++ = 0xef;
+            *dst++ = 0xbf;
+            *dst++ = 0xbd;
+            p = start + 1;
+            continue;
+        }
+
+        dst = ngx_cpymem(dst, start, p - start);
+    }
+
+    return dst;
 }

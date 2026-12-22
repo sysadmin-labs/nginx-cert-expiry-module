@@ -37,3 +37,44 @@ jobs:
 
       - name: Expiring, expired and healthy
         run: ci/expiry.sh "$HOME/nginx/sbin/nginx"
+
+  inventory:
+    name: the inventory, across a renewal, a reload and four workers
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # A certificate the workers may not read needs a master that runs as
+    # root and workers that do not, and a renewal that is not loaded yet
+    # needs a server that keeps running while the file changes.  t/ has
+    # neither: it starts one process as the user who runs it.
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/setup
+        with:
+          test-nginx: 'false'
+
+      - name: Fetch promtool
+        run: |
+          . .github/versions.env
+          url=https://github.com/prometheus/prometheus/releases/download
+          dir=prometheus-$PROMETHEUS_VERSION.linux-amd64
+          ci/fetch-verify.sh "$url/v$PROMETHEUS_VERSION/$dir.tar.gz" \
+            "$PROMETHEUS_SHA256" "$RUNNER_TEMP/prometheus.tar.gz"
+          tar xzf "$RUNNER_TEMP/prometheus.tar.gz" -C "$RUNNER_TEMP" \
+            "$dir/promtool"
+          echo "PROMTOOL=$RUNNER_TEMP/$dir/promtool" >> "$GITHUB_ENV"
+
+      - name: Build nginx, with the module built in and loadable
+        run: |
+          . .github/versions.env
+          ci/build.sh "$NGINX_VERSION" "$HOME/nginx"
+          ci/build.sh "$NGINX_VERSION" "$HOME/nginx-dyn" dynamic
+
+      - name: Built in
+        run: ci/inventory.sh "$HOME/nginx/sbin/nginx"
+
+      - name: Loadable
+        run: |
+          INVENTORY_LOAD_MODULE=$HOME/nginx-dyn/modules/ngx_http_cert_expiry_module.so \
+            ci/inventory.sh "$HOME/nginx-dyn/sbin/nginx"

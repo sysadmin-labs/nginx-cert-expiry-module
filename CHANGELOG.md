@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+### Added
+
+- `cert_expiry_status` answers a location with the inventory in the
+  Prometheus text format: per file the notAfter of the certificate nginx
+  loaded and of the one on disk, whether the last check could read the
+  file, when it last looked and when it last read it, and
+  `nginx_cert_expiry_reload_pending` for a file renewed on disk but not
+  loaded yet.  The loaded certificate comes from the SSL context nginx
+  built, so an RSA and an ECDSA certificate of one server are told apart.
+  Certificates named with variables or given as `data:` are listed as not
+  inventoried, with the server block that names them.  GET and HEAD only,
+  405 otherwise; access control is left to `allow`/`deny` or auth.
+- The checking worker hands what it found to the others through a shared
+  memory zone, so every worker answers a scrape with the same inventory.
+  The zone exists only where `cert_expiry_status` is set, and is laid out
+  afresh for every configuration.
+- CI: `ci/inventory.sh` runs a master as root and four workers through a
+  renewal on disk, a reload, a certificate only root may read and a file
+  name that needs escaping, checks that every worker agrees and that
+  promtool accepts every answer.  It runs in the Expiry workflow, built in
+  and loadable, and under the sanitizers and valgrind.
+
 ### Fixed
 
 - The README said a certificate given as `engine:` is not watched.  nginx

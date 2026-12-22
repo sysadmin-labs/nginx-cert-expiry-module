@@ -3,6 +3,9 @@ t/servroot/
 
 # created by ci/build.sh, ci/reload.sh and ci/expiry.sh
 ci-work/
+# created by the valgrind workflow
+vglog/
+valgrind.log
 # created by the sanitizer workflow
 sanlog/
 sanitizer.log

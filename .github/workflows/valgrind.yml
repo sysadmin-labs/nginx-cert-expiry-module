@@ -40,6 +40,29 @@ jobs:
             TEST_NGINX_BINARY="$HOME/nginx/sbin/nginx" \
             prove -r t/ 2>&1 | tee valgrind.log
 
+      - name: Run the inventory driver under valgrind
+        run: |
+          set -o pipefail
+          # The suite runs one process.  This is the master as root and
+          # four workers, the zone they share, and a reload.  Leaks are
+          # the suite's to find: here the master's own startup path would
+          # report what nginx keeps until exit, and the suppressions cover
+          # the single process path only.  The reports are written by
+          # root, so they are handed back before they are read, and they
+          # are read whether the driver passed or not.
+          mkdir -p vglog
+          rc=0
+          INVENTORY_WRAP="valgrind --leak-check=no --log-file=$PWD/vglog/vg.%p" \
+            INVENTORY_DEADLINE=120 INVENTORY_SCRAPES=100 PROMTOOL=skip \
+            ci/inventory.sh "$HOME/nginx/sbin/nginx" 2>&1 |
+            tee -a valgrind.log || rc=$?
+          sudo chown -R "$(id -u):$(id -g)" vglog
+          cat vglog/* >> valgrind.log
+          if [ "$rc" -ne 0 ]; then
+            cat vglog/* >&2
+          fi
+          exit "$rc"
+
       - name: No findings allowed
         run: |
           if grep -niE "invalid read|invalid write|definitely lost|indirectly lost|uninitialised|uninitialized value|conditional jump|mismatched free" valgrind.log; then

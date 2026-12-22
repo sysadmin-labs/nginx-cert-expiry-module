@@ -14,3 +14,20 @@
 # produce them at all.  The entry therefore comes out again as soon as the
 # shipped stable line no longer carries it.
 nonnull-attribute:ngx_pstrdup
+
+# nginx 1.28.3, 1.30.5 and 1.31.7 key their certificate cache with
+# ngx_murmur_hash2, which builds each word as data[3] << 24 on an int: a
+# byte of 0x80 or above in that place shifts into the sign bit, which is
+# undefined.  Any certificate path with a byte outside ASCII gets there,
+# and t/status.t and ci/inventory.sh name one on purpose, to see that the
+# label escaping copes.  The stack is nginx's own, from the configuration
+# parser down:
+#
+#     #0 ngx_murmur_hash2           src/core/ngx_murmurhash.c:22
+#     #1 ngx_ssl_cache_fetch        src/event/ngx_event_openssl_cache.c:221
+#     #2 ngx_ssl_certificate        src/event/ngx_event_openssl.c:490
+#     #4 ngx_http_ssl_merge_srv_conf
+#
+# This module never calls the function.  The entry comes out again when
+# nginx builds the word from unsigned values.
+shift-base:ngx_murmur_hash2
