@@ -118,9 +118,11 @@ holds, is reported as being on that fence.
 
 Not watched, and noted at info level when the configuration is read: a
 certificate whose path contains variables, since the file is known only once
-a handshake has named a server, and one given as `data:` or `engine:`, since
-that names no file at all.  `$ssl_expiry_days` still answers for those
-connections.
+a handshake has named a server, and one given as `data:`, since that names
+no file at all.  `$ssl_expiry_days` still answers for those connections.
+nginx knows `engine:` and `store:` for keys only; a certificate named so is
+a file of that name below the prefix, nginx loads it as one, and it is
+watched like any other.
 
 One worker reports.  Every worker writing the same line would multiply it by
 the number of workers.

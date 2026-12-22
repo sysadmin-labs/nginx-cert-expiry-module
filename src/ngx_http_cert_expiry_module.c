@@ -584,13 +584,16 @@ ngx_http_cert_expiry_postconf(ngx_conf_t *cf)
         for (j = 0; j < sscf->certificates->nelts; j++) {
 
             /*
-             * nginx takes a certificate inline as well, "data:..." and
-             * "engine:...".  Those name no file, so there is nothing here
-             * to open and a date to read.
+             * nginx takes a certificate inline as well, "data:...".  That
+             * names no file, so there is nothing here to open and a date
+             * to read.
+             *
+             * "engine:" and "store:" are forms of a key only.  A
+             * certificate named so is a file of that name below the
+             * prefix, and by the time this runs nginx has loaded it and
+             * made its name a full path, so it is watched like any other.
              */
-            if (ngx_strncmp(values[j].data, "data:", 5) == 0
-                || ngx_strncmp(values[j].data, "engine:", 7) == 0)
-            {
+            if (ngx_strncmp(values[j].data, "data:", 5) == 0) {
                 ngx_conf_log_error(NGX_LOG_INFO, cf, 0,
                                    "cert_expiry: a certificate that is not "
                                    "a file is not watched");

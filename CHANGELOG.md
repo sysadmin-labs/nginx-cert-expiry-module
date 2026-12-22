@@ -4,6 +4,12 @@
 
 ### Fixed
 
+- The README said a certificate given as `engine:` is not watched.  nginx
+  has no such certificate: `engine:` and `store:` name keys, and a
+  certificate named so is a file below the prefix, which nginx loads and
+  this module has always watched.  The dead branch that looked for the
+  prefix is gone.
+
 - CI: the Test::Nginx cache is now keyed by the Perl build, not just by
   the runner OS.  When the hosted image moved to Ubuntu 26.04 the cached
   `~/perl5` tree was restored against a new interpreter and every test
