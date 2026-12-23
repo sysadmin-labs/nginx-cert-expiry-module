@@ -1,5 +1,30 @@
 # Changelog
 
+## v0.1.4 (2026-12-23)
+
+### Fixed
+
+- The module did not build against freenginx: 0.1.2 and 0.1.3 stopped at
+  `no member named 'certs' in 'struct ngx_ssl_s'` and at
+  `ngx_stream_ssl_srv_conf_t`.  freenginx reports a version of nginx's
+  1.30 line, but hangs the certificates of a context on the `SSL_CTX` and
+  on one another instead of keeping them in an array, and still calls the
+  TLS configuration of a stream server `ngx_stream_ssl_conf_t`.  The
+  loaded certificate is now found there by walking that chain, by the
+  same file name as in nginx.  Nothing changes for nginx.
+
+### Changed
+
+- CI: Build & Test builds the module against freenginx 1.30.4, built in
+  and loadable, and runs the test suite, `ci/expiry.sh` and
+  `ci/inventory.sh` there.  `ci/build.sh` takes `freenginx-<version>` for
+  that and fetches from freenginx.org; the release is pinned in
+  `.github/versions.env` like the nginx ones.
+- The stream servers of `t/stream.t` and `ci/inventory.sh` listen with
+  `ssl`.  freenginx gives a stream server an SSL context only then, so a
+  stream server that names a certificate without it has loaded none, and
+  `cert_expiry_status` lists its file without a loaded certificate.
+
 ## v0.1.3 (2026-12-22)
 
 ### Added

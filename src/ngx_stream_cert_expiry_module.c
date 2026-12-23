@@ -25,6 +25,15 @@
 
 
 /*
+ * freenginx still calls the configuration of a stream server's TLS by the
+ * name nginx gave up for this one; the members read here are the same.
+ */
+#if (defined freenginx)
+typedef ngx_stream_ssl_conf_t  ngx_stream_ssl_srv_conf_t;
+#endif
+
+
+/*
  * The stream part: the certificates of stream servers and
  * $ssl_expiry_days for a session.  They are read, checked and reported by
  * the core module like those of http servers, by the same worker on the

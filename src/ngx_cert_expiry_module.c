@@ -67,6 +67,8 @@ static ngx_int_t ngx_cert_expiry_identify(X509 *cert, int64_t *not_after,
 static void ngx_cert_expiry_publish(ngx_cert_expiry_conf_t *cecf);
 static void ngx_cert_expiry_loaded(ngx_cert_expiry_cert_t *cert,
     ngx_cert_expiry_side_t *side, ngx_ssl_t *ssl);
+static ngx_uint_t ngx_cert_expiry_named(ngx_cert_expiry_cert_t *cert,
+    ngx_cert_expiry_side_t *side, X509 *x509);
 static ngx_int_t ngx_cert_expiry_skip(ngx_cert_expiry_conf_t *cecf,
     ngx_uint_t context, char *reason, ngx_str_t *certificate, u_char *file,
     ngx_uint_t line);
@@ -858,12 +860,39 @@ ngx_cert_expiry_add_server(ngx_conf_t *cf, ngx_uint_t context,
  * for a server with an RSA and an ECDSA certificate as much as for one
  * with a single file.  An http and a stream server naming the same file
  * have an SSL_CTX each, and each block's side is taken from its own.
+ *
+ * nginx keeps the certificates of a context in an array.  freenginx has
+ * no such array: it hangs the last certificate on the SSL_CTX and every
+ * certificate before it on the one loaded after it, as nginx did before
+ * it had the array.  The name on the certificate is the same in both.
  */
 static void
 ngx_cert_expiry_loaded(ngx_cert_expiry_cert_t *cert,
     ngx_cert_expiry_side_t *side, ngx_ssl_t *ssl)
 {
-    char        *name;
+#if (defined freenginx)
+
+    X509  *x509;
+
+    /*
+     * A stream server that names a certificate and has no "listen ... ssl"
+     * gets no SSL_CTX in freenginx: nothing was loaded for it.
+     */
+    if (ssl->ctx == NULL) {
+        return;
+    }
+
+    for (x509 = SSL_CTX_get_ex_data(ssl->ctx, ngx_ssl_certificate_index);
+         x509 != NULL;
+         x509 = X509_get_ex_data(x509, ngx_ssl_next_certificate_index))
+    {
+        if (ngx_cert_expiry_named(cert, side, x509)) {
+            return;
+        }
+    }
+
+#else
+
     X509       **x509;
     ngx_uint_t   i;
 
@@ -871,26 +900,41 @@ ngx_cert_expiry_loaded(ngx_cert_expiry_cert_t *cert,
 
     for (i = 0; i < ssl->certs.nelts; i++) {
 
-        name = X509_get_ex_data(x509[i], ngx_ssl_certificate_name_index);
-
-        if (name == NULL
-            || ngx_strlen(name) != cert->name.len
-            || ngx_strncmp(name, cert->name.data, cert->name.len) != 0)
-        {
-            continue;
+        if (ngx_cert_expiry_named(cert, side, x509[i])) {
+            return;
         }
-
-        if (ngx_cert_expiry_identify(x509[i], &side->not_after, side->sha256)
-            == NGX_OK)
-        {
-            side->loaded = 1;
-
-        } else {
-            ERR_clear_error();
-        }
-
-        return;
     }
+
+#endif
+}
+
+
+/* whether nginx loaded this certificate from the file, and if so, its side */
+static ngx_uint_t
+ngx_cert_expiry_named(ngx_cert_expiry_cert_t *cert,
+    ngx_cert_expiry_side_t *side, X509 *x509)
+{
+    char  *name;
+
+    name = X509_get_ex_data(x509, ngx_ssl_certificate_name_index);
+
+    if (name == NULL
+        || ngx_strlen(name) != cert->name.len
+        || ngx_strncmp(name, cert->name.data, cert->name.len) != 0)
+    {
+        return 0;
+    }
+
+    if (ngx_cert_expiry_identify(x509, &side->not_after, side->sha256)
+        == NGX_OK)
+    {
+        side->loaded = 1;
+
+    } else {
+        ERR_clear_error();
+    }
+
+    return 1;
 }
 
 

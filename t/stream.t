@@ -89,7 +89,7 @@ __DATA__
 --- main_config
     stream {
         server {
-            listen 127.0.0.1:$TEST_NGINX_STREAM_PORT1;
+            listen 127.0.0.1:$TEST_NGINX_STREAM_PORT1 ssl;
             ssl_certificate     $TEST_NGINX_CERT_DIR/tcp.crt;
             ssl_certificate_key $TEST_NGINX_CERT_DIR/tcp.key;
             return ok;
@@ -120,7 +120,7 @@ context="http",file="[^"]*tcp\.crt"
 --- main_config
     stream {
         server {
-            listen 127.0.0.1:$TEST_NGINX_STREAM_PORT1;
+            listen 127.0.0.1:$TEST_NGINX_STREAM_PORT1 ssl;
             ssl_certificate     $TEST_NGINX_CERT_DIR/both.crt;
             ssl_certificate_key $TEST_NGINX_CERT_DIR/both.key;
             return ok;
@@ -153,7 +153,7 @@ qr/\A(?=.*^nginx_cert_expiry_loaded_not_after_timestamp_seconds\{context="stream
 --- main_config
     stream {
         server {
-            listen 127.0.0.1:$TEST_NGINX_STREAM_PORT1;
+            listen 127.0.0.1:$TEST_NGINX_STREAM_PORT1 ssl;
             ssl_certificate     $TEST_NGINX_CERT_DIR/pair-rsa.crt;
             ssl_certificate_key $TEST_NGINX_CERT_DIR/pair-rsa.key;
             ssl_certificate     $TEST_NGINX_CERT_DIR/pair-ec.crt;
@@ -180,7 +180,7 @@ qr/^$l\{context="stream",file="$d\/pair-rsa\.crt"\} $::end{'pair-rsa'}\n$l\{cont
 --- main_config
     stream {
         server {
-            listen 127.0.0.1:$TEST_NGINX_STREAM_PORT1;
+            listen 127.0.0.1:$TEST_NGINX_STREAM_PORT1 ssl;
             ssl_certificate     $TEST_NGINX_CERT_DIR/$ssl_server_name.crt;
             ssl_certificate_key $TEST_NGINX_CERT_DIR/tcp.key;
             return ok;
@@ -206,7 +206,7 @@ ssl_server_name\.crt"\}
 --- main_config
     stream {
         server {
-            listen 127.0.0.1:$TEST_NGINX_STREAM_PORT1;
+            listen 127.0.0.1:$TEST_NGINX_STREAM_PORT1 ssl;
             ssl_certificate     "data:$TEST_NGINX_RSA_PEM";
             ssl_certificate_key $TEST_NGINX_CERT_DIR/tcp.key;
             return ok;
@@ -234,7 +234,7 @@ BEGIN CERTIFICATE
         cert_expiry_warn 3d;
 
         server {
-            listen 127.0.0.1:$TEST_NGINX_STREAM_PORT1;
+            listen 127.0.0.1:$TEST_NGINX_STREAM_PORT1 ssl;
             ssl_certificate     $TEST_NGINX_CERT_DIR/tcp.crt;
             ssl_certificate_key $TEST_NGINX_CERT_DIR/tcp.key;
             return ok;
@@ -401,19 +401,19 @@ ok
 --- main_config
     stream {
         server {
-            listen 127.0.0.1:$TEST_NGINX_STREAM_PORT1;
+            listen 127.0.0.1:$TEST_NGINX_STREAM_PORT1 ssl;
             ssl_certificate     $TEST_NGINX_CERT_DIR/tcp.crt;
             ssl_certificate_key $TEST_NGINX_CERT_DIR/tcp.key;
             return ok;
         }
         server {
-            listen 127.0.0.1:$TEST_NGINX_STREAM_PORT2;
+            listen 127.0.0.1:$TEST_NGINX_STREAM_PORT2 ssl;
             ssl_certificate     $TEST_NGINX_CERT_DIR/tcp.crt;
             ssl_certificate_key $TEST_NGINX_CERT_DIR/tcp.key;
             return ok;
         }
         server {
-            listen 127.0.0.1:$TEST_NGINX_STREAM_PORT3;
+            listen 127.0.0.1:$TEST_NGINX_STREAM_PORT3 ssl;
             ssl_certificate     $TEST_NGINX_CERT_DIR/web.crt;
             ssl_certificate_key $TEST_NGINX_CERT_DIR/web.key;
             return ok;

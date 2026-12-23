@@ -5,7 +5,12 @@
 #     ci/build.sh 1.30.5 /tmp/nginx-test
 #     TEST_NGINX_BINARY=/tmp/nginx-test/sbin/nginx prove -r t/
 #
-# usage: ci/build.sh <nginx version> <install prefix> [mode]
+# usage: ci/build.sh <version> <install prefix> [mode]
+#
+# A version that starts with "freenginx-" builds freenginx instead, from
+# freenginx.org.  It reports a version of nginx's 1.30 line and keeps a
+# server's certificates and the stream TLS configuration as nginx had them
+# before, so it is a build of its own and not one more nginx release.
 #
 #     static    the module built into the binary (the default)
 #     dynamic   the module built as a loadable object
@@ -34,6 +39,16 @@ SRC=$(cd "$(dirname "$0")/.." && pwd)
 WORK=${CI_WORK:-$SRC/ci-work}
 JOBS=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)
 
+case $NGINX in
+freenginx-*)
+	SERVER=freenginx
+	NGINX=${NGINX#freenginx-}
+	;;
+*)
+	SERVER=nginx
+	;;
+esac
+
 # Every version and digest comes from one file, so a local run pins what a
 # CI run pins.  Not overridable from the environment: a version and its
 # digest have to move together.
@@ -47,16 +62,24 @@ PINS=$SRC/.github/versions.env
 
 mkdir -p "$WORK"
 
-tarball=$WORK/nginx-$NGINX.tar.gz
-url=https://nginx.org/download/nginx-$NGINX.tar.gz
+tarball=$WORK/$SERVER-$NGINX.tar.gz
+if [ "$SERVER" = freenginx ]; then
+	url=https://freenginx.org/download/freenginx-$NGINX.tar.gz
+else
+	url=https://nginx.org/download/nginx-$NGINX.tar.gz
+fi
 
 # The digest is looked up by version, so building another release means
 # adding its pin first.  A missing pin fails the build instead of being
 # waved through.
-key=NGINX_$(echo "$NGINX" | tr . _)_SHA256
+if [ "$SERVER" = freenginx ]; then
+	key=FREENGINX_$(echo "$NGINX" | tr . _)_SHA256
+else
+	key=NGINX_$(echo "$NGINX" | tr . _)_SHA256
+fi
 eval "want=\${$key:-}"
 if [ -z "$want" ]; then
-	echo "ci/build.sh: no sha256 for nginx $NGINX in $PINS" >&2
+	echo "ci/build.sh: no sha256 for $SERVER $NGINX in $PINS" >&2
 	echo "ci/build.sh: harvest one with" >&2
 	echo "    ci/fetch-verify.sh $url - $tarball" >&2
 	exit 1
@@ -64,7 +87,7 @@ fi
 
 "$SRC/ci/fetch-verify.sh" "$url" "$want" "$tarball"
 
-rm -rf "$WORK/nginx-$NGINX"
+rm -rf "$WORK/$SERVER-$NGINX"
 tar xzf "$tarball" -C "$WORK"
 
 case $MODE in
@@ -99,7 +122,7 @@ none)
 	;;
 esac
 
-cd "$WORK/nginx-$NGINX"
+cd "$WORK/$SERVER-$NGINX"
 
 # --with-http_ssl_module is required: the module reads the certificates of
 # a TLS server.  The stream part is built where stream_ssl is.
@@ -117,14 +140,14 @@ fi
 echo "== configure ($MODE, stream: $STREAM)"
 # shellcheck disable=SC2086  # $stream is a list of options on purpose
 ./configure --prefix="$PREFIX" --with-debug --with-http_ssl_module $stream \
-	"$how=$SRC" "$@" > "$WORK/configure-$NGINX.log" 2>&1 ||
-	{ tail -30 "$WORK/configure-$NGINX.log"; exit 1; }
+	"$how=$SRC" "$@" > "$WORK/configure-$SERVER-$NGINX.log" 2>&1 ||
+	{ tail -30 "$WORK/configure-$SERVER-$NGINX.log"; exit 1; }
 
 echo "== make -j$JOBS"
-make -j"$JOBS" > "$WORK/make-$NGINX.log" 2>&1 ||
-	{ tail -40 "$WORK/make-$NGINX.log"; exit 1; }
+make -j"$JOBS" > "$WORK/make-$SERVER-$NGINX.log" 2>&1 ||
+	{ tail -40 "$WORK/make-$SERVER-$NGINX.log"; exit 1; }
 
-if grep -E "(cert_expiry_module\.c|ngx_cert_expiry\.h).*warning" "$WORK/make-$NGINX.log"; then
+if grep -E "(cert_expiry_module\.c|ngx_cert_expiry\.h).*warning" "$WORK/make-$SERVER-$NGINX.log"; then
 	echo "ci/build.sh: the compiler warned about this module, see above" >&2
 	exit 1
 fi

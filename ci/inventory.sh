@@ -167,25 +167,25 @@ stream_block() {
 	[ "$STREAM" = yes ] || return 0
 	printf 'stream {\n'
 	printf '    server {\n'
-	printf '        listen 127.0.0.1:%s;\n' "$((PORT + 2))"
+	printf '        listen 127.0.0.1:%s ssl;\n' "$((PORT + 2))"
 	printf '        ssl_certificate %s/certs/sswap.crt;\n' "$WORK"
 	printf '        ssl_certificate_key %s/certs/sswap.key;\n' "$WORK"
 	printf '        return x;\n'
 	printf '    }\n'
 	printf '    server {\n'
-	printf '        listen 127.0.0.1:%s;\n' "$((PORT + 3))"
+	printf '        listen 127.0.0.1:%s ssl;\n' "$((PORT + 3))"
 	printf '        ssl_certificate %s/certs/slocked.crt;\n' "$WORK"
 	printf '        ssl_certificate_key %s/certs/slocked.key;\n' "$WORK"
 	printf '        return x;\n'
 	printf '    }\n'
 	printf '    server {\n'
-	printf '        listen 127.0.0.1:%s;\n' "$((PORT + 4))"
+	printf '        listen 127.0.0.1:%s ssl;\n' "$((PORT + 4))"
 	printf '        ssl_certificate %s/certs/%s.crt;\n' "$WORK" "$1"
 	printf '        ssl_certificate_key %s/certs/%s.key;\n' "$WORK" "$1"
 	printf '        return x;\n'
 	printf '    }\n'
 	printf '    server { # the stream one with variables\n'
-	printf '        listen 127.0.0.1:%s;\n' "$((PORT + 5))"
+	printf '        listen 127.0.0.1:%s ssl;\n' "$((PORT + 5))"
 	printf '        ssl_certificate %s/certs/$ssl_server_name.crt;\n' "$WORK"
 	printf '        ssl_certificate_key %s/certs/sswap.key;\n' "$WORK"
 	printf '        return x;\n'

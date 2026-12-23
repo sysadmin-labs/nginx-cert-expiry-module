@@ -337,6 +337,11 @@ or as a loadable module
     --add-dynamic-module=/path/to/nginx-cert-expiry-module
 ```
 
+freenginx is built against in the same way.  A stream server there has an
+SSL context only where its `listen` carries `ssl`, so the certificate of a
+stream server without it is not loaded, and is listed without a loaded
+certificate.
+
 The stream part is built where nginx has `--with-stream_ssl_module`, and
 left out otherwise; a build without stream, or with stream and without
 stream_ssl, carries the http part alone.  A build without
@@ -383,6 +388,9 @@ ci/expiry.sh /tmp/nginx-test/sbin/nginx
 ci/reload.sh /tmp/nginx-test/sbin/nginx
 PROMTOOL=/path/to/promtool ci/inventory.sh /tmp/nginx-test/sbin/nginx
 ```
+
+`ci/build.sh freenginx-1.30.4 /tmp/freenginx-test` builds freenginx
+instead, from freenginx.org.
 
 `ci/build.sh` takes `CI_STREAM=ssl|dynamic|plain|none` for the stream
 part of the build, `ssl` by default, and `ci/modules.sh` prints the

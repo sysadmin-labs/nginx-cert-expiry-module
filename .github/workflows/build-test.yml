@@ -100,3 +100,57 @@ jobs:
           TEST_NGINX_LOAD_MODULES="$mods" \
             TEST_NGINX_NO_SHUFFLE=1 \
             TEST_NGINX_BINARY="$HOME/nginx/sbin/nginx" prove -r t/
+
+  freenginx:
+    name: freenginx, ${{ matrix.mode }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # freenginx reports a version of nginx's 1.30 line, yet keeps a
+    # server's certificates on the SSL_CTX and not in an array, names the
+    # stream TLS configuration as nginx used to, and gives a stream server
+    # an SSL context only where it listens with ssl.  No nginx release
+    # stands in for that, and www/freenginx ships the module: 0.1.2 and
+    # 0.1.3 did not compile there.
+
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [static, dynamic]
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/setup
+
+      - name: Build freenginx
+        env:
+          MODE: ${{ matrix.mode }}
+        run: |
+          . .github/versions.env
+          # the loadable build takes a loadable stream as well, so that
+          # both objects of this module are loaded, in order
+          if [ "$MODE" = dynamic ]; then
+            export CI_STREAM=dynamic
+          fi
+          ci/build.sh "freenginx-$FREENGINX_VERSION" "$HOME/freenginx" "$MODE"
+
+      - name: Run the test suite
+        run: |
+          mods=$(ci/modules.sh "$HOME/freenginx")
+          echo "loading: ${mods:-nothing}"
+          TEST_NGINX_LOAD_MODULES="$mods" \
+            TEST_NGINX_NO_SHUFFLE=1 \
+            TEST_NGINX_BINARY="$HOME/freenginx/sbin/nginx" prove -r t/
+
+      - name: Three certificates, three answers
+        run: |
+          EXPIRY_LOAD_MODULE=$(ci/modules.sh "$HOME/freenginx") \
+            ci/expiry.sh "$HOME/freenginx/sbin/nginx"
+
+      - name: The inventory, in every worker and across a reload
+        run: |
+          # promtool has its say in the expiry workflow; the exposition
+          # format does not depend on the server
+          PROMTOOL=skip \
+            INVENTORY_LOAD_MODULE=$(ci/modules.sh "$HOME/freenginx") \
+            ci/inventory.sh "$HOME/freenginx/sbin/nginx"
